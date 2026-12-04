@@ -16,6 +16,7 @@ import uuid
 
 import paramiko
 
+from routeros_config import static_ipv4_addresses
 from windows_lan import FACTORY_HOST, LanSetupError, find_adapter, is_elevated, relaunch_elevated, temporary_address
 
 
@@ -29,6 +30,14 @@ POLL_SECONDS = 3
 
 
 class ProvisionError(Exception):
+    pass
+
+
+class ImportFailed(ProvisionError):
+    pass
+
+
+class RouterWaitTimeout(ProvisionError):
     pass
 
 
@@ -136,34 +145,55 @@ def uptime(client):
 
 def wait_for_router(address, password, key, seconds, action, ready=None, *, previous_key=None, auth_hint=None,
                     source_address=None):
+    return wait_for_peers(
+        ((address, source_address),), password, key, seconds, action, ready,
+        previous_key=previous_key, auth_hint=auth_hint,
+    )
+
+
+def wait_for_peers(peers, password, key, seconds, action, ready, *, previous_key=None, auth_hint=None):
     deadline = time.monotonic() + seconds
-    next_log = 0
+    next_log = {}
+    multiple = len(peers) > 1
     while time.monotonic() < deadline:
-        candidate = None
-        try:
-            candidate, fingerprint = connect(address, password, key, source_address=source_address)
-            if ready is None or ready(candidate):
-                result, candidate = candidate, None
-                LOG.info("SSH %s:%s готовий (%s). %s", *address, fingerprint, action)
-                return result, fingerprint
-            status = "SSH доступний, очікуємо завершення етапу"
-        except HostKeyMismatch as exc:
-            if exc.actual != previous_key:
+        for address, source_address in peers:
+            if time.monotonic() >= deadline:
+                break
+            candidate = None
+            try:
+                candidate, fingerprint = connect(address, password, key, source_address=source_address)
+                if ready is None or ready(candidate):
+                    result, candidate = candidate, None
+                    LOG.info("SSH %s:%s готовий (%s). %s", *address, fingerprint, action)
+                    return result, fingerprint
+                status = "SSH доступний, очікуємо завершення етапу"
+            except HostKeyMismatch as exc:
+                if exc.actual != previous_key and not multiple:
+                    raise
+                status = "SSH ще показує ключ до скидання" if exc.actual == previous_key else "Ключ SSH не збігається"
+            except paramiko.AuthenticationException as exc:
+                status = auth_hint or f"Роутер відхилив новий пароль на {address[0]}:{address[1]}."
+                if not multiple:
+                    raise ProvisionError(status) from exc
+            except (OSError, EOFError, paramiko.SSHException) as exc:
+                status = f"SSH поки недоступний ({type(exc).__name__})"
+            except ImportFailed:
                 raise
-            status = "SSH ще показує ключ до скидання"
-        except paramiko.AuthenticationException as exc:
-            message = auth_hint or f"RouterOS відхилив новий пароль на {address[0]}:{address[1]}."
-            raise ProvisionError(message) from exc
-        except (OSError, EOFError, paramiko.SSHException) as exc:
-            status = f"SSH поки недоступний ({type(exc).__name__})"
-        finally:
-            if candidate is not None:
-                candidate.close()
-        if time.monotonic() >= next_log:
-            LOG.info("%s:%s — %s. %s", *address, status, action)
-            next_log = time.monotonic() + 15
-        time.sleep(POLL_SECONDS)
-    raise ProvisionError(f"Сплив час очікування. Етап — {action}.")
+            except ProvisionError:
+                if not multiple:
+                    raise
+                status = "Не вдалося прочитати мітку імпорту за цією адресою"
+            finally:
+                if candidate is not None:
+                    candidate.close()
+            now = time.monotonic()
+            if now >= next_log.get(address, 0):
+                LOG.info("%s:%s — %s. %s", *address, status, action)
+                next_log[address] = now + 15
+        remaining = deadline - time.monotonic()
+        if remaining > 0:
+            time.sleep(min(POLL_SECONDS, remaining))
+    raise RouterWaitTimeout(f"Сплив час очікування. Етап — {action}.")
 
 
 def request_advanced(channel):
@@ -242,7 +272,7 @@ def stage_config(client, config, token, startup_delay):
             except (OSError, EOFError, paramiko.SSHException):
                 LOG.warning("Перевірте тимчасовий файл у RouterOS. %s", config_path)
             raise
-    LOG.info("Перевірку синтаксису .rsc пройдено.")
+    LOG.info("Синтаксис .rsc пройшов пробну перевірку перед імпортом.")
     return config_path
 
 
@@ -254,7 +284,7 @@ def import_ready(client, token):
     )
     done, started, errors = map(int, query(client, expression, "результат імпорту").split(","))
     if not done and started and errors:
-        raise ProvisionError(f"Імпорт .rsc перервався. Перегляньте Log у RouterOS після мітки provision-{token}-started.")
+        raise ImportFailed(f"Імпорт .rsc перервався. Перегляньте Log у RouterOS після мітки provision-{token}-started.")
     return done > 0
 
 
@@ -330,13 +360,59 @@ def factory_subnet(host):
         return False
 
 
-def provision(args, config, current_password, new_password, *, source_address=None):
+def import_peers(args, source, adapter=None):
+    port = args.after_port or args.port
+    if args.after_host:
+        return (((args.after_host, port), None),)
+
+    entries = static_ipv4_addresses(source)
+    if not entries:
+        LOG.info("У .rsc не знайдено статичної IPv4-адреси. Після імпорту перевіримо початкову адресу %s.", args.host)
+        return (((args.host, port), None),)
+
+    hosts = tuple(dict.fromkeys(str(entry.ip) for entry in entries))
+    if adapter is None:
+        if len(hosts) != 1:
+            raise ProvisionError(f"У .rsc знайдено кілька IPv4-адрес ({', '.join(hosts)}). Укажіть адресу LAN у параметрі after_host.")
+        return (((hosts[0], port), None),)
+
+    direct = {}
+    factory = []
+    own_addresses = {address.ip for address in adapter.addresses}
+    for entry in entries:
+        if entry.ip in own_addresses:
+            continue
+        host = str(entry.ip)
+        local = max(
+            (address for address in adapter.addresses if entry.ip in address.network
+             and (entry.network.prefixlen == 32 or address.ip in entry.network)),
+            key=lambda address: address.network.prefixlen,
+            default=None,
+        )
+        if local is not None:
+            direct[host] = str(local.ip)
+        elif adapter.needs_factory_address and factory_subnet(host):
+            factory.append(host)
+    for host in factory:
+        direct.setdefault(host, None)
+    if not direct:
+        raise ProvisionError(
+            f"На Ethernet-адаптері {adapter.name} немає придатної IP-адреси для підключення після імпорту. "
+            f"У .rsc знайдено {', '.join(hosts)}. Перевірте підмережу ПК та адресу LAN роутера в after_host."
+        )
+    return tuple(((host, port), bind_address) for host, bind_address in direct.items())
+
+
+def provision(args, config, current_password, new_password, *, peers=None, source_address=None):
     initial = (args.host, args.port)
-    final = (args.after_host or args.host, args.after_port or args.port)
+    if peers is None:
+        peers = import_peers(args, config.decode("utf-8"))
+    peers = tuple((address, bind or (source_address if factory_subnet(address[0]) else None)) for address, bind in peers)
+    post_import = ", ".join(f"{host}:{port}" for (host, port), _ in peers)
     if not new_password:
         raise ProvisionError("MIKROTIK_NEW_PASSWORD має містити новий пароль.")
     token = uuid.uuid4().hex[:12]
-    LOG.info("Запуск %s · %s:%s → %s:%s · %s", token, *initial, *final, args.config)
+    LOG.info("Запуск %s · %s:%s → %s · %s", token, *initial, post_import, args.config)
     LOG.info("[1/7] Підключення до роутера. Якщо його щойно ввімкнули, програма дочекається запуску.")
     auth_hint = "Початковий вхід відхилено. Перевірте MIKROTIK_INITIAL_PASSWORD."
     if args.settings is not None:
@@ -376,14 +452,20 @@ def provision(args, config, current_password, new_password, *, source_address=No
         LOG.info("[5/7] Скидання з keep-users=yes і no-defaults=yes")
         reset = f"/system/reset-configuration keep-users=yes no-defaults=yes run-after-reset={ros_string(config_path)}"
         checked(rebooted, f":execute {{ :delay 2s; {reset}; }}", "відправлення команди скидання")
-    LOG.info("[6/7] Очікування імпорту .rsc після завантаження")
-    router, _ = wait_for_router(
-        final, new_password, args.after_host_key, args.boot_wait,
-        "імпорт після скидання", lambda candidate: import_ready(candidate, token),
-        previous_key=fingerprint,
-        source_address=source_address if factory_subnet(final[0]) else None,
-    )
+    LOG.info("[6/7] Очікування імпорту .rsc після завантаження за адресами %s", post_import)
+    try:
+        router, _ = wait_for_peers(
+            peers, new_password, args.after_host_key, args.boot_wait,
+            "підтвердження імпорту після скидання", lambda candidate: import_ready(candidate, token),
+            previous_key=fingerprint,
+        )
+    except RouterWaitTimeout as exc:
+        raise ProvisionError(
+            f"Не вдалося підтвердити імпорт через SSH за адресами {post_import}. "
+            f"У WinBox за MAC-адресою перевірте IP роутера та мітку provision-{token}-ok у Log."
+        ) from exc
     with router:
+        LOG.info("Імпорт .rsc підтверджено за міткою provision-%s-ok.", token)
         if query(router, MODE, "режим після скидання") != "advanced":
             raise ProvisionError("Після скидання режим advanced не підтверджено.")
         LOG.info("[7/7] Перевірка двох скриптів")
@@ -520,20 +602,24 @@ def main(default_settings=None):
         source = args.config.read_bytes().decode("utf-8-sig")
         if not source.strip() or "\x00" in source:
             raise ProvisionError("Потрібен непорожній текстовий файл .rsc у UTF-8.")
-        LOG.info("Файл конфігурації — %s", args.config)
+        LOG.info("Знайдено локальний файл конфігурації — %s", args.config)
         with ExitStack() as cleanup:
             local_address = None
+            adapter = None
             if args.settings is not None:
                 print("\nНалаштування роутера MikroTik\n")
                 print("1. Під'єднайте ПК кабелем до LAN-порту роутера та ввімкніть живлення.", flush=True)
                 if sys.platform == "win32" and args.host == FACTORY_HOST:
                     adapter = find_adapter()
-                    if adapter is not None:
-                        if not is_elevated():
-                            LOG.info("Підтвердьте запит Windows, щоб додати тимчасову IP-адресу для MikroTik.")
-                            relaunch_elevated()
-                            return 0
-                        local_address = cleanup.enter_context(temporary_address(adapter, args.after_host))
+            peers = import_peers(args, source, adapter)
+            if adapter is not None and adapter.needs_factory_address:
+                if not is_elevated():
+                    LOG.info("Підтвердьте запит Windows, щоб додати тимчасову IP-адресу для MikroTik.")
+                    relaunch_elevated()
+                    return 0
+                reserved = tuple(host for (host, _), _ in peers)
+                local_address = cleanup.enter_context(temporary_address(adapter, reserved))
+            if args.settings is not None:
                 print("2. Знайдіть заводський пароль на коробці або на етикетці роутера.")
                 print("   Перевірте введений пароль перед Enter. Якщо пароль порожній, просто натисніть Enter.\n", flush=True)
                 current_password = input("Заводський пароль > ")
@@ -541,7 +627,7 @@ def main(default_settings=None):
             else:
                 current_password = os.environ.get("MIKROTIK_INITIAL_PASSWORD", "")
                 new_password = os.environ.get("MIKROTIK_NEW_PASSWORD", "admin")
-            provision(args, source.encode("utf-8"), current_password, new_password, source_address=local_address)
+            provision(args, source.encode("utf-8"), current_password, new_password, peers=peers, source_address=local_address)
     except KeyboardInterrupt:
         LOG.error("Виконання перервано.")
         return 130

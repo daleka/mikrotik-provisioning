@@ -1,6 +1,7 @@
 import base64
 from contextlib import contextmanager
 import ctypes
+from dataclasses import dataclass
 from ipaddress import IPv4Address, IPv4Interface
 import json
 import logging
@@ -18,6 +19,14 @@ LOG = logging.getLogger("mikrotik")
 
 class LanSetupError(Exception):
     pass
+
+
+@dataclass(frozen=True)
+class EthernetAdapter:
+    index: int
+    name: str
+    addresses: tuple[IPv4Interface, ...]
+    needs_factory_address: bool
 
 
 def _powershell(script):
@@ -95,22 +104,22 @@ ConvertTo-Json -InputObject $adapters -Depth 4 -Compress
         names = ", ".join(adapter["name"] for adapter in candidates)
         raise LanSetupError(f"Підключено кілька Ethernet-адаптерів ({names}). Залиште підключеним лише кабель до MikroTik і запустіть програму знову.")
     adapter, = candidates
-    if any(
-        not address["SkipAsSource"] and factory in IPv4Interface(
-            f'{address["IPAddress"]}/{address["PrefixLength"]}'
-        ).network for address in adapter["addresses"]
-    ):
-        return None
-    if adapter["dhcp"] != "Disabled":
+    local_addresses = tuple(
+        IPv4Interface(f'{address["IPAddress"]}/{address["PrefixLength"]}')
+        for address in adapter["addresses"] if not address["SkipAsSource"]
+    )
+    needs_factory_address = not any(factory in address.network for address in local_addresses)
+    if needs_factory_address and adapter["dhcp"] != "Disabled":
         raise LanSetupError(f"На адаптері {adapter['name']} увімкнено DHCP. Для тимчасової IP-адреси потрібен Ethernet-адаптер зі статичною IPv4.")
-    return adapter["index"], adapter["name"]
+    return EthernetAdapter(adapter["index"], adapter["name"], local_addresses, needs_factory_address)
 
 
 @contextmanager
-def temporary_address(adapter, after_host=None):
-    index, name = adapter
-    index = int(index)
-    candidates = tuple(address for address in TEMPORARY_ADDRESSES if address != after_host)
+def temporary_address(adapter, reserved_addresses=()):
+    index = int(adapter.index)
+    candidates = tuple(address for address in TEMPORARY_ADDRESSES if address not in reserved_addresses)
+    if not candidates:
+        raise LanSetupError("Усі тимчасові адреси в заводській підмережі зарезервовані для роутера.")
     address_list = ", ".join(f"'{address}'" for address in candidates)
     address = _powershell(f"""
 $ip = Get-NetIPInterface -InterfaceIndex {index} -AddressFamily IPv4 -PolicyStore ActiveStore
@@ -146,7 +155,7 @@ try {{
 """)
     if address not in candidates:
         raise LanSetupError("Windows не підтвердила додавання тимчасової IP-адреси.")
-    LOG.info("Windows · %s · додано тимчасову IPv4-адресу %s/24.", name, address)
+    LOG.info("Windows · %s · додано тимчасову IPv4-адресу %s/24.", adapter.name, address)
     try:
         yield address
     finally:
