@@ -8,6 +8,7 @@ import logging
 import os
 from pathlib import Path
 import re
+import sys
 import time
 import uuid
 
@@ -372,8 +373,13 @@ def is_config_file(path):
     return path is not None and path.suffix.lower() == ".rsc" and path.is_file()
 
 
-def read_settings(path):
-    settings = json.loads(path.read_text(encoding="utf-8-sig"))
+def read_settings(path, *, allow_missing=False):
+    try:
+        settings = json.loads(path.read_text(encoding="utf-8-sig"))
+    except FileNotFoundError:
+        if not allow_missing:
+            raise
+        settings = {}
     if not isinstance(settings, dict):
         raise ProvisionError(f"Файл {path} має містити об’єкт JSON.")
     fields = {
@@ -394,9 +400,11 @@ def read_settings(path):
     return settings
 
 
-def parse_args():
+def parse_args(default_settings=None):
     settings_parser = argparse.ArgumentParser(add_help=False)
-    settings_parser.add_argument("--settings", type=Path, help="файл JSON для запуску з одним запитом пароля")
+    settings_parser.add_argument(
+        "--settings", type=Path, default=default_settings, help="файл JSON для запуску з одним запитом пароля"
+    )
     parser = argparse.ArgumentParser(
         description="Первинне налаштування MikroTik RouterOS через SSH/SFTP.", parents=[settings_parser]
     )
@@ -415,13 +423,11 @@ def parse_args():
     parser.add_argument("--log", type=Path, default=Path("mikrotik-provision.log"), help="локальний UTF-8 лог")
     settings_path, _ = settings_parser.parse_known_args()
     if settings_path.settings is not None:
-        parser.set_defaults(**read_settings(settings_path.settings))
+        parser.set_defaults(**read_settings(settings_path.settings, allow_missing=settings_path.settings == default_settings))
     args = parser.parse_args()
     if args.settings is None and (args.config is None or args.scripts is None):
         parser.error("укажіть --config і --scripts або скористайтеся --settings")
-    if not is_config_file(args.config):
-        if args.settings is not None:
-            raise ProvisionError(f"Файл конфігурації .rsc за шляхом {args.config} відсутній або має інший формат.")
+    if args.settings is None and not is_config_file(args.config):
         parser.error(f"потрібен наявний файл .rsc. Вказаний шлях — {args.config}")
     if args.config.resolve() == args.log.resolve():
         parser.error("файл .rsc і журнал мають різні шляхи")
@@ -445,14 +451,16 @@ def parse_args():
     return args
 
 
-def main():
+def main(default_settings=None):
     logging.getLogger("paramiko").setLevel(logging.CRITICAL)
     try:
-        args = parse_args()
+        args = parse_args(default_settings)
         logging.basicConfig(
             level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s",
             handlers=[logging.StreamHandler(), logging.FileHandler(args.log, encoding="utf-8")],
         )
+        if not is_config_file(args.config):
+            raise ProvisionError(f"Покладіть файл конфігурації .rsc у папку програми. Очікуваний файл — {args.config}.")
         source = args.config.read_bytes().decode("utf-8-sig")
         if not source.strip() or "\x00" in source:
             raise ProvisionError("Потрібен непорожній текстовий файл .rsc у UTF-8.")
@@ -473,4 +481,9 @@ def main():
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    standalone_launch = getattr(sys, "frozen", False) and len(sys.argv) == 1
+    settings_file = Path(sys.executable).with_name("settings.json") if standalone_launch else None
+    result = main(settings_file)
+    if standalone_launch:
+        time.sleep(12)
+    raise SystemExit(result)
