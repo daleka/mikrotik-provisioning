@@ -44,6 +44,7 @@ LEASE_REFRESH_SECONDS = 15 * 60
 SEQUENCE_FILE = "router-sequence.sqlite3"
 DEFAULT_LOG_FILE = "mikrotik-provision.log"
 FACTORY_PASSWORD_PROMPT = "Заводський пароль > "
+NEXT_ROUTER_PROMPT = "Під’єднайте наступний роутер, введіть Y і натисніть Enter. > "
 
 
 class ProvisionError(Exception):
@@ -76,21 +77,22 @@ class HostKeyMismatch(ProvisionError):
 
 
 class HostKey(paramiko.MissingHostKeyPolicy):
-    def __init__(self, expected):
+    def __init__(self, expected, completed_key):
         self.expected = expected
+        self.completed_key = completed_key
         self.fingerprint = None
 
     def missing_host_key(self, client, hostname, key):
         digest = hashlib.sha256(key.asbytes()).digest()
         self.fingerprint = "SHA256:" + base64.b64encode(digest).decode().rstrip("=")
-        if self.expected and self.expected != self.fingerprint:
+        if self.fingerprint == self.completed_key or (self.expected and self.expected != self.fingerprint):
             raise HostKeyMismatch(hostname, self.expected, self.fingerprint)
 
 
-def connect(address, password, expected_key, *, source_address=None):
+def connect(address, password, expected_key, *, source_address=None, completed_key=None):
     host, port = address
     client = paramiko.SSHClient()
-    key = HostKey(expected_key)
+    key = HostKey(expected_key, completed_key)
     client.set_missing_host_key_policy(key)
     connection = None
     try:
@@ -222,20 +224,22 @@ def prepare_windows_lan(args, source, cleanup):
 
 
 def wait_for_router(address, password, key, seconds, action, ready=None, *, previous_key=None, auth_hint=None,
-                    source_address=None, keep_network=None, report_reconnect=False):
+                    source_address=None, keep_network=None, report_reconnect=False, completed_key=None):
     return wait_for_peers(
         ((address, source_address),), password, key, seconds, action, ready,
         previous_key=previous_key, auth_hint=auth_hint, keep_network=keep_network, report_reconnect=report_reconnect,
+        completed_key=completed_key,
     )
 
 
 def wait_for_peers(peers, password, key, seconds, action, ready, *, previous_key=None, auth_hint=None,
-                   keep_network=None, report_reconnect=False):
+                   keep_network=None, report_reconnect=False, completed_key=None):
     deadline = float("inf") if seconds is None else time.monotonic() + seconds
     last_status = {}
     disconnected = set()
     reported_outage = False
     reported_return = False
+    reported_completed = False
     multiple = len(peers) > 1
     while time.monotonic() < deadline:
         for address, source_address in peers:
@@ -248,7 +252,9 @@ def wait_for_peers(peers, password, key, seconds, action, ready, *, previous_key
                 continue
             candidate = None
             try:
-                candidate, fingerprint = connect(address, password, key, source_address=source_address)
+                candidate, fingerprint = connect(
+                    address, password, key, source_address=source_address, completed_key=completed_key,
+                )
                 disconnected.discard(address)
                 if reported_outage and not reported_return:
                     LOG.info("Роутер знову відповідає через SSH.")
@@ -258,9 +264,15 @@ def wait_for_peers(peers, password, key, seconds, action, ready, *, previous_key
                     return result, fingerprint
                 status = "SSH доступний, етап триває"
             except HostKeyMismatch as exc:
-                if exc.actual != previous_key and not multiple:
-                    raise
-                status = "SSH ще показує ключ до скидання" if exc.actual == previous_key else "Ключ SSH не збігається"
+                if exc.actual == completed_key:
+                    status = "Попередній роутер ще підключений"
+                    if not reported_completed:
+                        LOG.info("%s. Очікуємо наступний.", status)
+                        reported_completed = True
+                else:
+                    if exc.actual != previous_key and not multiple:
+                        raise
+                    status = "SSH ще показує ключ до скидання" if exc.actual == previous_key else "Ключ SSH не збігається"
             except paramiko.BadAuthenticationType as exc:
                 status = f"SSH на {address[0]}:{address[1]} не дозволяє вхід за паролем."
                 if not multiple:
@@ -630,7 +642,8 @@ def import_peers(args, source, adapter=None):
     return tuple(((host, port), bind_address) for host, bind_address in direct.items())
 
 
-def provision(args, config, current_password, new_password, *, peers=None, source_address=None, keep_network=None):
+def provision(args, config, current_password, new_password, *, peers=None, source_address=None, keep_network=None,
+              completed_key=None):
     initial = (args.host, args.port)
     source = config.decode("utf-8")
     identity = numbered_identity(source)
@@ -655,7 +668,7 @@ def provision(args, config, current_password, new_password, *, peers=None, sourc
         try:
             client, fingerprint = wait_for_router(
                 initial, current_password, args.initial_host_key, initial_wait, "початкове підключення",
-                auth_hint=auth_hint, source_address=source_address, keep_network=keep_network,
+                auth_hint=auth_hint, source_address=source_address, keep_network=keep_network, completed_key=completed_key,
             )
         except RouterPasswordRejected:
             if not interactive_password:
@@ -714,7 +727,7 @@ def provision(args, config, current_password, new_password, *, peers=None, sourc
         checked(rebooted, f":execute {{ :delay 2s; {reset}; }}", "відправлення команди скидання")
     LOG.info("[7/8] Чекаємо імпорт і підключення через SSH (%s).", post_import)
     try:
-        router, _ = wait_for_peers(
+        router, final_key = wait_for_peers(
             peers, new_password, args.after_host_key, args.boot_wait,
             "підтвердження імпорту після скидання", lambda candidate: import_ready(candidate, token),
             previous_key=fingerprint, keep_network=keep_network, report_reconnect=True,
@@ -725,20 +738,19 @@ def provision(args, config, current_password, new_password, *, peers=None, sourc
             f"У WinBox за MAC-адресою перевірте IP роутера та мітку provision-{token}-ok у Log."
         ) from exc
     with router:
+        actual_ip = router.get_transport().getpeername()[0]
         if query(router, MODE, "режим після скидання") != "advanced":
             raise ProvisionError("Після скидання режим advanced не підтверджено.")
-        if assigned_name is not None:
-            actual_name = query(router, "[/system/identity/get name]", "ім’я роутера після імпорту")
-            if actual_name != assigned_name:
-                raise ProvisionError(f"Після імпорту ім’я роутера {actual_name!r}. Очікувалось {assigned_name!r}.")
-            LOG.info("Імпорт підтверджено. Ім’я роутера — %s.", actual_name)
-        else:
-            LOG.info("Імпорт підтверджено.")
+        LOG.info("Імпорт підтверджено.")
         names = args.scripts or discover_scripts(router)
         LOG.info("[8/8] Перевіряємо запуск скриптів %s.", ", ".join(names))
         verify_scripts(router, names, args.script_check, args.script_wait, token)
+        actual_name = query(router, "[/system/identity/get name]", "ім’я роутера після імпорту")
+        if assigned_name is not None and actual_name != assigned_name:
+            raise ProvisionError(f"Після імпорту ім’я роутера {actual_name!r}. Очікувалось {assigned_name!r}.")
         remove_staged_config(router, config_path)
-    LOG.info("Готово. Роутер налаштовано. Підтверджено запуск обох скриптів.")
+    LOG.info("Конфігурацію завершено. Назва — %s. IP — %s.", actual_name, actual_ip)
+    return final_key
 
 
 def is_config_file(path):
@@ -858,6 +870,15 @@ def append_log(path):
     logging.getLogger().addHandler(handler)
 
 
+def wait_for_next_router():
+    try:
+        while input(NEXT_ROUTER_PROMPT).strip().casefold() != "y":
+            pass
+    except EOFError:
+        return False
+    return True
+
+
 def main(default_settings=None):
     """Return an exit code, or None when an elevated instance takes over."""
     logging.getLogger("paramiko").setLevel(logging.CRITICAL)
@@ -877,24 +898,28 @@ def main(default_settings=None):
         if not source.strip() or "\x00" in source:
             raise ProvisionError("Потрібен непорожній текстовий файл .rsc у UTF-8.")
         LOG.info("Файл конфігурації — %s", args.config.name)
-        with ExitStack() as cleanup:
-            if args.settings is not None:
-                print("Під’єднайте ПК до LAN-порту MikroTik і ввімкніть роутер.", flush=True)
-            if args.settings is not None and sys.platform == "win32" and args.host == FACTORY_HOST:
-                prepared = wait_for_lan(lambda: prepare_windows_lan(args, source, cleanup))
-                if prepared is None:
-                    return None
-                peers, local_address, keep_network = prepared
-            else:
-                peers, local_address, keep_network = import_peers(args, source), None, None
-            if args.settings is not None:
-                current_password = None
-                new_password = "admin"
-            else:
-                current_password = os.environ.get("MIKROTIK_INITIAL_PASSWORD", "")
-                new_password = os.environ.get("MIKROTIK_NEW_PASSWORD", "admin")
-            provision(args, source.encode("utf-8"), current_password, new_password,
-                      peers=peers, source_address=local_address, keep_network=keep_network)
+        config = source.encode("utf-8")
+        interactive = args.settings is not None
+        if interactive:
+            print("Під’єднайте ПК до LAN-порту MikroTik і ввімкніть роутер.", flush=True)
+        current_password = None if interactive else os.environ.get("MIKROTIK_INITIAL_PASSWORD", "")
+        new_password = "admin" if interactive else os.environ.get("MIKROTIK_NEW_PASSWORD", "admin")
+        completed_key = None
+        while True:
+            with ExitStack() as cleanup:
+                if interactive and sys.platform == "win32" and args.host == FACTORY_HOST:
+                    prepared = wait_for_lan(lambda: prepare_windows_lan(args, source, cleanup))
+                    if prepared is None:
+                        return None
+                    peers, local_address, keep_network = prepared
+                else:
+                    peers, local_address, keep_network = import_peers(args, source), None, None
+                completed_key = provision(
+                    args, config, current_password, new_password, peers=peers, source_address=local_address,
+                    keep_network=keep_network, completed_key=completed_key,
+                )
+            if default_settings is None or not wait_for_next_router():
+                break
     except KeyboardInterrupt:
         message = "Виконання перервано."
         result = 130
