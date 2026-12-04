@@ -1,5 +1,4 @@
 {
-  "config": "router.rsc",
   "host": "192.168.88.1",
   "port": 22,
   "after_host": null,

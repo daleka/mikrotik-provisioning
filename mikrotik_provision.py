@@ -377,6 +377,24 @@ def is_config_file(path):
     return path is not None and path.suffix.lower() == ".rsc" and path.is_file()
 
 
+def find_config_file(folder):
+    candidates = sorted(
+        (path for path in folder.iterdir() if is_config_file(path)),
+        key=lambda path: path.name.casefold(),
+    )
+    if not candidates:
+        raise ProvisionError(
+            f"У папці {folder} немає файлу .rsc. Додайте один файл конфігурації поруч із програмою та запустіть її знову."
+        )
+    if len(candidates) > 1:
+        names = ", ".join(f"«{path.name}»" for path in candidates)
+        raise ProvisionError(
+            f"Знайдено кілька файлів .rsc — {names}. Видаліть або перенесіть зайві файли з папки програми, "
+            "щоб залишився один, і запустіть програму знову."
+        )
+    return candidates[0]
+
+
 def read_settings(path, *, allow_missing=False):
     try:
         settings = json.loads(path.read_text(encoding="utf-8-sig"))
@@ -396,10 +414,11 @@ def read_settings(path, *, allow_missing=False):
             raise ProvisionError(f"Невідомий параметр {name} у файлі {path}.")
         if type(value) not in fields[name]:
             raise ProvisionError(f"Некоректне значення параметра {name} у файлі {path}.")
-    config_name = settings.get("config", "router.rsc")
-    if not config_name or any(character in config_name for character in "/\\:"):
-        raise ProvisionError(f"У полі config укажіть лише ім’я файлу .rsc у папці програми. Файл налаштувань — {path}.")
-    settings["config"] = path.parent / config_name
+    if "config" in settings:
+        config_name = settings["config"]
+        if not config_name or any(character in config_name for character in "/\\:"):
+            raise ProvisionError(f"У полі config укажіть лише ім’я файлу .rsc у папці програми. Файл налаштувань — {path}.")
+        settings["config"] = path.parent / config_name
     settings["log"] = path.parent / settings.get("log", "mikrotik-provision.log")
     return settings
 
@@ -427,14 +446,20 @@ def parse_args(default_settings=None):
     parser.add_argument("--log", type=Path, default=Path("mikrotik-provision.log"), help="локальний UTF-8 лог")
     settings_path, _ = settings_parser.parse_known_args()
     if settings_path.settings is not None:
-        parser.set_defaults(**read_settings(settings_path.settings, allow_missing=settings_path.settings == default_settings))
+        is_default_settings = settings_path.settings == default_settings
+        settings = read_settings(settings_path.settings, allow_missing=is_default_settings)
+        if is_default_settings:
+            settings.pop("config", None)
+        parser.set_defaults(**settings)
     args = parser.parse_args()
     if args.settings is None and (args.config is None or args.scripts is None):
         parser.error("укажіть --config і --scripts або скористайтеся --settings")
     if args.settings is None and not is_config_file(args.config):
         parser.error(f"потрібен наявний файл .rsc. Вказаний шлях — {args.config}")
-    if args.config.resolve() == args.log.resolve():
+    if args.config is not None and args.config.resolve() == args.log.resolve():
         parser.error("файл .rsc і журнал мають різні шляхи")
+    if args.config is None and args.log.resolve().suffix.lower() == ".rsc":
+        parser.error("журнал не може мати розширення .rsc")
     if args.settings is not None and args.settings.resolve() == args.log.resolve():
         parser.error("файл налаштувань і журнал мають різні шляхи")
     if args.scripts:
@@ -463,11 +488,14 @@ def main(default_settings=None):
             level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s",
             handlers=[logging.StreamHandler(), logging.FileHandler(args.log, encoding="utf-8")],
         )
+        if args.config is None:
+            args.config = find_config_file(args.settings.absolute().parent)
         if not is_config_file(args.config):
             raise ProvisionError(f"Потрібен файл {args.config}. Попросіть того, хто підготував пакет, додати цей файл.")
         source = args.config.read_bytes().decode("utf-8-sig")
         if not source.strip() or "\x00" in source:
             raise ProvisionError("Потрібен непорожній текстовий файл .rsc у UTF-8.")
+        LOG.info("Файл конфігурації — %s", args.config)
         if args.settings is not None:
             print("\nНалаштування роутера MikroTik\n")
             print("1. Під'єднайте ПК кабелем до LAN-порту роутера та ввімкніть живлення.")
