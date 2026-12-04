@@ -1,11 +1,14 @@
 import argparse
+from array import array
 import base64
 from contextlib import ExitStack
+from functools import cache
 import hashlib
 import io
 from ipaddress import IPv4Address, IPv4Network
 import json
 import logging
+from math import sin, tau
 import os
 from pathlib import Path
 import re
@@ -14,6 +17,7 @@ import sys
 from tempfile import TemporaryDirectory
 import time
 import uuid
+import wave
 
 import paramiko
 from paramiko.auth_strategy import AuthStrategy
@@ -208,16 +212,47 @@ def uptime(client):
     return int(query(client, UPTIME, "час роботи RouterOS"))
 
 
+@cache
+def operator_chime():
+    sample_rate = 24000
+    fade_samples = sample_rate * 10 // 1000
+    samples = array("h")
+    for frequency, milliseconds in ((784, 230), (1175, 320)):
+        if samples:
+            samples.extend([0] * (sample_rate * 65 // 1000))
+        frame_count = sample_rate * milliseconds // 1000
+        radians_per_frame = tau * frequency / sample_rate
+        for frame in range(frame_count):
+            gain = min(frame, frame_count - frame - 1, fade_samples) / fade_samples
+            phase = radians_per_frame * frame
+            tone = 0.86 * sin(phase) + 0.14 * sin(2 * phase)
+            samples.append(round(30000 * gain * tone))
+
+    buffer = io.BytesIO()
+    with wave.open(buffer, "wb") as output:
+        output.setnchannels(1)
+        output.setsampwidth(2)
+        output.setframerate(sample_rate)
+        output.writeframes(samples)
+    return buffer.getvalue()
+
+
 def signal_operator():
     if sys.platform != "win32":
         return
     try:
         import winsound
+    except ImportError:
+        return
 
-        winsound.Beep(880, 180)
-    except (ImportError, OSError, RuntimeError):
-        # Keep prompts usable if audio is unavailable.
-        pass
+    try:
+        winsound.PlaySound(operator_chime(), winsound.SND_MEMORY | winsound.SND_NODEFAULT)
+    except (OSError, RuntimeError):
+        try:
+            winsound.Beep(1100, 350)
+        except (OSError, RuntimeError):
+            # Keep prompts usable if audio is unavailable.
+            pass
 
 
 def read_operator_input(prompt):
