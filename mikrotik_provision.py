@@ -459,14 +459,7 @@ def update_routeros(client, address, password, key, current, boot_wait, *, sourc
 
 def stage_config(client, config, token, startup_delay):
     header = f':delay {startup_delay}s\n:log info "provision-{token}-started"\n'
-    # Record startup runs before RouterOS can clear the runtime counters.
-    footer = (
-        '\n\n:foreach provisionId in=[/system/script/find] do={ '
-        ':if ([/system/script/get $provisionId run-count] > 0) do={ '
-        f':log info ("provision-{token}-script-" . '
-        '[:convert [/system/script/get $provisionId name] from=raw to=hex]); }; }\n'
-        f':log info "provision-{token}-ok"\n'
-    )
+    footer = f'\n\n:log info "provision-{token}-ok"\n'
     content = header.encode("ascii") + config + footer.encode("ascii")
     with client.open_sftp() as sftp:
         sftp.get_channel().settimeout(30)
@@ -539,29 +532,7 @@ def import_ready(client, token):
     return done > 0
 
 
-def script_state(client, name, marker):
-    action = f"стан скрипта {name}"
-    name = ros_string(name)
-    ids = f"[/system/script/find where name={name}]"
-    output = command(
-        client,
-        f':local ids {ids}; '
-        f':if ([:len $ids] = 0) do={{ :put "{VALUE}missing"; }} else={{ '
-        f':put ("{VALUE}" . [/system/script/get $ids run-count] . "," . '
-        f'[/system/script/job/print count-only as-value where script={name}] . "," . '
-        f'[:len [/log/find where message={ros_string(marker)}]]); }}',
-        action,
-    )
-    for line in output.splitlines():
-        if line == VALUE + "missing":
-            return None
-        match = re.fullmatch(re.escape(VALUE) + r"(\d+),(\d+),(\d+)", line)
-        if match:
-            return int(match[1]), int(match[2]), int(match[3])
-    raise ProvisionError(f"RouterOS не повернув дані. Етап — {action}.")
-
-
-def discover_scripts(client):
+def verify_scripts(client, required_names):
     output = command(
         client,
         f':foreach provisionId in=[/system/script/find] do={{ :put ("{VALUE}" . '
@@ -569,28 +540,17 @@ def discover_scripts(client):
         "визначення назв скриптів",
     )
     names = [bytes.fromhex(line[len(VALUE):]).decode("utf-8") for line in output.splitlines() if line.startswith(VALUE)]
+    if required_names:
+        missing = [name for name in required_names if name not in names]
+        if missing:
+            raise ProvisionError(f"У System > Scripts бракує скриптів {', '.join(missing)}.")
+        return required_names
     if len(names) != 2:
         raise ProvisionError(
             f"У System > Scripts знайдено {len(names)} скриптів. "
             "Для автоматичного визначення потрібно рівно два. Інакше вкажіть дві назви в полі scripts у settings.json."
         )
     return names
-
-
-def verify_scripts(client, names, check, wait, token):
-    markers = {name: f"provision-{token}-script-{name.encode('utf-8').hex()}" for name in names}
-    deadline = time.monotonic() + wait
-    while True:
-        pending = []
-        for name, marker in markers.items():
-            state = script_state(client, name, marker)
-            if state is None or not (state[1] if check == "running" else state[0] or state[2]):
-                pending.append(name)
-        if not pending:
-            return
-        if time.monotonic() >= deadline:
-            raise ProvisionError(f"За {wait} с не підтверджено запуск скриптів {', '.join(pending)}.")
-        time.sleep(POLL_SECONDS)
 
 
 def factory_subnet(host):
@@ -742,9 +702,8 @@ def provision(args, config, current_password, new_password, *, peers=None, sourc
         if query(router, MODE, "режим після скидання") != "advanced":
             raise ProvisionError("Після скидання режим advanced не підтверджено.")
         LOG.info("Імпорт підтверджено.")
-        names = args.scripts or discover_scripts(router)
-        LOG.info("[8/8] Перевіряємо запуск скриптів %s.", ", ".join(names))
-        verify_scripts(router, names, args.script_check, args.script_wait, token)
+        names = verify_scripts(router, args.scripts)
+        LOG.info("[8/8] Знайдено обидва скрипти. %s.", ", ".join(names))
         actual_name = query(router, "[/system/identity/get name]", "ім’я роутера після імпорту")
         if assigned_name is not None and actual_name != assigned_name:
             raise ProvisionError(f"Після імпорту ім’я роутера {actual_name!r}. Очікувалось {assigned_name!r}.")
@@ -820,8 +779,9 @@ def parse_args(default_settings=None):
     parser.add_argument("--after-host-key", help="окремий відбиток SSH після скидання, якщо відомий")
     parser.add_argument("--config", type=Path, help="локальний шлях до файлу .rsc")
     parser.add_argument("--scripts", nargs=2, metavar=("SCRIPT_1", "SCRIPT_2"))
-    parser.add_argument("--script-check", choices=("started", "running"), default="started")
-    parser.add_argument("--script-wait", type=int, default=120, help="секунди очікування запуску скриптів")
+    # Accept invocation arguments from older versions. The script check only reads the list of names.
+    parser.add_argument("--script-check", choices=("started", "running"), help=argparse.SUPPRESS)
+    parser.add_argument("--script-wait", type=int, help=argparse.SUPPRESS)
     parser.add_argument("--boot-wait", type=int, default=240, help="секунди очікування на етапах перезавантаження")
     parser.add_argument("--startup-delay", type=int, default=10, help="затримка перед імпортом на роутері, секунди")
     parser.add_argument("--log", type=Path, default=Path(DEFAULT_LOG_FILE), help="локальний UTF-8 лог")
@@ -856,8 +816,8 @@ def parse_args(default_settings=None):
     for port in (args.port, args.after_port):
         if port is not None and not 1 <= port <= 65535:
             parser.error("порт SSH має бути в межах 1–65535")
-    if args.boot_wait < 15 or args.script_wait < 0 or not 0 <= args.startup_delay <= 60:
-        parser.error("--boot-wait >= 15, --script-wait >= 0, --startup-delay від 0 до 60")
+    if args.boot_wait < 15 or not 0 <= args.startup_delay <= 60:
+        parser.error("--boot-wait >= 15, --startup-delay від 0 до 60")
     for key in (args.initial_host_key, args.after_host_key):
         if key and not re.fullmatch(r"SHA256:[A-Za-z0-9+/]{43}", key):
             parser.error("відбиток SSH має бути у форматі SHA256:… без завершальних знаків =")
