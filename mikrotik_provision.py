@@ -158,15 +158,15 @@ def uptime(client):
 
 
 def wait_for_lan(prepare):
-    next_log = 0
+    reported = set()
     while True:
         try:
             return prepare()
         except LanNotReady as exc:
-            now = time.monotonic()
-            if now >= next_log:
-                LOG.info("%s Програма продовжує пошук. Щоб зупинити його, натисніть Ctrl+C.", exc)
-                next_log = now + 15
+            message = str(exc)
+            if message not in reported:
+                LOG.info("%s Зупинити пошук можна через Ctrl+C.", message)
+                reported.add(message)
             time.sleep(POLL_SECONDS)
 
 
@@ -182,7 +182,8 @@ def keep_temporary_address(adapter, address):
         try:
             refresh_temporary_address(adapter, address)
         except LanSetupError as exc:
-            LOG.info("Тимчасова адреса Windows поки недоступна. Спробуємо знову. %s", exc)
+            if ready:
+                LOG.info("Чекаємо відновлення мережі Windows. %s", exc)
             next_refresh = now + 15
             ready = False
         else:
@@ -218,7 +219,7 @@ def wait_for_router(address, password, key, seconds, action, ready=None, *, prev
 def wait_for_peers(peers, password, key, seconds, action, ready, *, previous_key=None, auth_hint=None,
                    keep_network=None):
     deadline = float("inf") if seconds is None else time.monotonic() + seconds
-    next_log = {}
+    last_status = {}
     multiple = len(peers) > 1
     while time.monotonic() < deadline:
         if keep_network is not None and not keep_network():
@@ -232,9 +233,8 @@ def wait_for_peers(peers, password, key, seconds, action, ready, *, previous_key
                 candidate, fingerprint = connect(address, password, key, source_address=source_address)
                 if ready is None or ready(candidate):
                     result, candidate = candidate, None
-                    LOG.info("SSH %s:%s готовий (%s). %s", *address, fingerprint, action)
                     return result, fingerprint
-                status = "SSH доступний, очікуємо завершення етапу"
+                status = "SSH доступний, етап триває"
             except HostKeyMismatch as exc:
                 if exc.actual != previous_key and not multiple:
                     raise
@@ -254,14 +254,12 @@ def wait_for_peers(peers, password, key, seconds, action, ready, *, previous_key
             finally:
                 if candidate is not None:
                     candidate.close()
-            now = time.monotonic()
-            if now >= next_log.get(address, 0):
-                LOG.info("%s:%s — %s. %s", *address, status, action)
-                next_log[address] = now + 15
+            last_status[address] = status
         remaining = deadline - time.monotonic()
         if remaining > 0:
             time.sleep(min(POLL_SECONDS, remaining))
-    raise RouterWaitTimeout(f"Сплив час очікування. Етап — {action}.")
+    details = " ".join(f"{host}:{port} — {status.rstrip('.')}." for (host, port), status in last_status.items())
+    raise RouterWaitTimeout(f"Сплив час очікування. Етап — {action}. {details}".strip())
 
 
 def request_advanced(channel):
@@ -276,8 +274,8 @@ def request_advanced(channel):
         if "too many" in notice or "cancel" in notice:
             raise ProvisionError(f"RouterOS відхилив запит зміни режиму. {notice.strip()}")
         if ("power" in notice or "button" in notice) and re.search(r"activat|confirm", notice):
-            LOG.info("ВАША ДІЯ. Протягом 5 хвилин вимкніть живлення роутера й увімкніть його знову.")
-            LOG.info("Залиште кабель LAN підключеним. Програма продовжить після запуску роутера.")
+            LOG.info("ВАША ДІЯ. Від’єднайте живлення роутера на 3 секунди, потім під’єднайте його знову. "
+                     "Зробіть це протягом 5 хвилин. Залиште кабель LAN підключеним.")
             return
         if channel.exit_status_ready() and not (stdout or stderr):
             break
@@ -336,8 +334,7 @@ def upload_upgrade_and_reboot(client, packages):
             for package in packages:
                 partial = f"{prefix}-{package.name}.part"
                 owned.add(partial)
-                size = sftp.put(str(package), partial, confirm=True).st_size
-                LOG.info("Пакет %s передано через SFTP (%d байтів).", package.name, size)
+                sftp.put(str(package), partial, confirm=True)
                 staged.append((partial, package.name))
             for partial, name in staged:
                 sftp.rename(partial, name)
@@ -357,21 +354,18 @@ def upload_upgrade_and_reboot(client, packages):
 
 def update_routeros(client, address, password, key, current, boot_wait, *, source_address=None):
     target = stable_release()
-    LOG.info("RouterOS · встановлена версія %s · поточна Stable %s.", current, target)
     if version_key(current) >= version_key(target):
-        LOG.info("Встановлена версія вже актуальна для каналу Stable.")
+        LOG.info("RouterOS %s уже актуальна.", current)
         return client
 
     architecture = query(client, "[/system/resource/get architecture-name]", "архітектура RouterOS")
     names = installed_package_names(client, current.split()[0])
-    LOG.info("Завантаження RouterOS %s для %s. Пакети — %s.", target, architecture, ", ".join(names))
+    LOG.info("Оновлюємо RouterOS %s → %s. Залиште живлення та кабель підключеними.", current.split()[0], target)
     with TemporaryDirectory(prefix="mikrotik-update-") as folder:
         packages = download_packages(target, architecture, names, Path(folder))
         before_uptime = uptime(client)
         before_time = time.monotonic()
         upload_upgrade_and_reboot(client, packages)
-
-    LOG.info("Оновлення RouterOS %s. Дочекайтеся перезавантаження, залиште живлення та кабель підключеними.", target)
 
     def upgraded(candidate):
         version = query(candidate, "[/system/resource/get version]", "версія RouterOS після оновлення")
@@ -394,7 +388,7 @@ def update_routeros(client, address, password, key, current, boot_wait, *, sourc
     except BaseException:
         updated.close()
         raise
-    LOG.info("Перевірено RouterOS %s і пакети після оновлення.", target)
+    LOG.info("Оновлено до RouterOS %s.", target)
     return updated
 
 
@@ -418,7 +412,6 @@ def stage_config(client, config, token, startup_delay):
             with sftp.open(config_path, "rb") as uploaded:
                 if uploaded.read() != content:
                     raise ProvisionError(f"Не збігаються дані після передачі {config_path}.")
-            LOG.info("SFTP перевірив %s (%d байтів)", config_path, len(content))
             checked(client, f"/import file-name={ros_string(config_path)} verbose=yes dry-run",
                     "перевірка синтаксису .rsc", timeout=90)
         except (ProvisionError, OSError, EOFError, paramiko.SSHException):
@@ -429,7 +422,6 @@ def stage_config(client, config, token, startup_delay):
             except (OSError, EOFError, paramiko.SSHException):
                 LOG.warning("Перевірте тимчасовий файл у RouterOS. %s", config_path)
             raise
-    LOG.info("Синтаксис .rsc пройшов пробну перевірку перед імпортом.")
     return config_path
 
 
@@ -461,7 +453,6 @@ def stage_numbered_config(client, source, identity, sequence_file, token, startu
     config_path = None
     try:
         with allocate_identity(sequence_file, identity.prefix, identity.number, identity.width, router_id) as name:
-            LOG.info("Ім’я цього роутера під час імпорту — %s.", name)
             config = identity.replace(source, name).encode("utf-8")
             config_path = stage_config(client, config, token, startup_delay)
     except IdentitySequenceError:
@@ -518,33 +509,22 @@ def discover_scripts(client):
             f"У System > Scripts знайдено {len(names)} скриптів. "
             "Для автоматичного визначення потрібно рівно два. Інакше вкажіть дві назви в полі scripts у settings.json."
         )
-    LOG.info("Скрипти визначено після імпорту. %s", ", ".join(names))
     return names
 
 
 def verify_scripts(client, names, check, wait, token):
-    previous = {}
+    markers = {name: f"provision-{token}-script-{name.encode('utf-8').hex()}" for name in names}
     deadline = time.monotonic() + wait
     while True:
-        states = {
-            name: script_state(client, name, f"provision-{token}-script-{name.encode('utf-8').hex()}")
-            for name in names
-        }
         pending = []
-        for name, state in states.items():
-            if name not in previous or previous[name] != state:
-                if state is None:
-                    LOG.info("Скрипт %s поки відсутній", name)
-                else:
-                    LOG.info("Скрипт %s — запусків %d, активних задач %d, міток запуску після імпорту %d",
-                             name, *state)
+        for name, marker in markers.items():
+            state = script_state(client, name, marker)
             if state is None or not (state[1] if check == "running" else state[0] or state[2]):
                 pending.append(name)
         if not pending:
             return
         if time.monotonic() >= deadline:
-            raise ProvisionError(f"Не підтверджено запуск скриптів за {wait} с. {', '.join(pending)}")
-        previous = states
+            raise ProvisionError(f"За {wait} с не підтверджено запуск скриптів {', '.join(pending)}.")
         time.sleep(POLL_SECONDS)
 
 
@@ -562,7 +542,6 @@ def import_peers(args, source, adapter=None):
 
     entries = static_ipv4_addresses(source)
     if not entries:
-        LOG.info("У .rsc не знайдено статичної IPv4-адреси. Після імпорту перевіримо початкову адресу %s.", args.host)
         return (((args.host, port), None),)
 
     hosts = tuple(dict.fromkeys(str(entry.ip) for entry in entries))
@@ -610,12 +589,10 @@ def provision(args, config, current_password, new_password, *, peers=None, sourc
     if not new_password:
         raise ProvisionError("MIKROTIK_NEW_PASSWORD має містити новий пароль.")
     token = uuid.uuid4().hex[:12]
-    LOG.info("Запуск %s · %s:%s → %s · %s", token, *initial, post_import, args.config)
-    LOG.info("[1/8] Підключення до роутера.")
+    LOG.info("[1/8] Чекаємо на підключення до MikroTik (%s:%s).", *initial)
     auth_hint = "Початковий вхід відхилено. Перевірте MIKROTIK_INITIAL_PASSWORD."
     initial_wait = args.boot_wait
     if args.settings is not None:
-        LOG.info("Чекаємо, поки MikroTik відповість через SSH. Щоб зупинити пошук, натисніть Ctrl+C.")
         auth_hint = "Роутер відхилив пароль. Звірте його з коробкою або етикеткою та запустіть програму знову."
         initial_wait = None
     client, fingerprint = wait_for_router(
@@ -625,11 +602,9 @@ def provision(args, config, current_password, new_password, *, peers=None, sourc
     with client:
         version = query(client, "[/system/resource/get version]", "версія RouterOS")
         board = query(client, "[/system/resource/get board-name]", "модель MikroTik")
-        LOG.info("%s, RouterOS %s, SSH %s", board, version, fingerprint)
         match = re.match(r"(\d+)\.(\d+)", version)
         if not match or tuple(map(int, match.groups())) < (7, 17):
-            raise ProvisionError("Потрібен RouterOS 7.17 або новіший.")
-        LOG.info("[2/8] Зміна пароля admin та перевірка нового входу")
+            raise ProvisionError(f"{board}, RouterOS {version}. Потрібен RouterOS 7.17 або новіший.")
         if current_password != new_password:
             checked(client, f"/user/set admin password={ros_string(new_password)}", "зміна пароля admin")
     try:
@@ -638,14 +613,18 @@ def provision(args, config, current_password, new_password, *, peers=None, sourc
         raise ProvisionError("Вхід із новим паролем відхилено.") from exc
     with ExitStack() as sessions:
         sessions.enter_context(client)
-        LOG.info("[3/8] Перевірка оновлення RouterOS Stable")
+        LOG.info("[2/8] %s. Вхід із новим паролем підтверджено.", board)
+        LOG.info("[3/8] Перевіряємо версію RouterOS Stable.")
         updated = update_routeros(client, initial, new_password, fingerprint, version, args.boot_wait, source_address=source_address)
         if updated is not client:
             client = sessions.enter_context(updated)
         mode = query(client, MODE, "поточний режим")
         if mode not in {"home", "basic", "advanced", "rose"}:
             raise ProvisionError(f"Не розпізнано режим RouterOS. {mode}")
-        LOG.info("[4/8] Поточний режим %s. Підготовка перезавантаження", mode)
+        if mode == "advanced":
+            LOG.info("[4/8] Режим advanced активний. Перезавантажуємо роутер.")
+        else:
+            LOG.info("[4/8] Перемикаємо режим %s → advanced.", mode)
         rebooted, _ = reboot_to_advanced(
             client, initial, new_password, fingerprint, mode, args.boot_wait, source_address=source_address,
         )
@@ -653,7 +632,7 @@ def provision(args, config, current_password, new_password, *, peers=None, sourc
         mode = query(rebooted, MODE, "режим після перезавантаження")
         if mode != "advanced":
             raise ProvisionError(f"Після перезавантаження отримано режим {mode}. Очікувався advanced.")
-        LOG.info("[5/8] Підтверджено advanced. Передача .rsc та перевірка синтаксису")
+        LOG.info("[5/8] Режим advanced підтверджено. Передаємо й перевіряємо .rsc.")
         assigned_name = None
         if identity is None:
             config_path = stage_config(rebooted, config, token, args.startup_delay)
@@ -661,10 +640,10 @@ def provision(args, config, current_password, new_password, *, peers=None, sourc
             config_path, assigned_name = stage_numbered_config(
                 rebooted, source, identity, sequence_file, token, args.startup_delay,
             )
-        LOG.info("[6/8] Скидання з keep-users=yes і no-defaults=yes")
+        LOG.info("[6/8] Скидаємо конфігурацію й перезавантажуємо роутер.")
         reset = f"/system/reset-configuration keep-users=yes no-defaults=yes run-after-reset={ros_string(config_path)}"
         checked(rebooted, f":execute {{ :delay 2s; {reset}; }}", "відправлення команди скидання")
-    LOG.info("[7/8] Очікування імпорту .rsc після завантаження за адресами %s", post_import)
+    LOG.info("[7/8] Чекаємо імпорт і підключення через SSH (%s).", post_import)
     try:
         router, _ = wait_for_peers(
             peers, new_password, args.after_host_key, args.boot_wait,
@@ -673,20 +652,21 @@ def provision(args, config, current_password, new_password, *, peers=None, sourc
         )
     except RouterWaitTimeout as exc:
         raise ProvisionError(
-            f"Не вдалося підтвердити імпорт через SSH за адресами {post_import}. "
+            f"{exc} "
             f"У WinBox за MAC-адресою перевірте IP роутера та мітку provision-{token}-ok у Log."
         ) from exc
     with router:
-        LOG.info("Імпорт .rsc підтверджено за міткою provision-%s-ok.", token)
+        if query(router, MODE, "режим після скидання") != "advanced":
+            raise ProvisionError("Після скидання режим advanced не підтверджено.")
         if assigned_name is not None:
             actual_name = query(router, "[/system/identity/get name]", "ім’я роутера після імпорту")
             if actual_name != assigned_name:
                 raise ProvisionError(f"Після імпорту ім’я роутера {actual_name!r}. Очікувалось {assigned_name!r}.")
-            LOG.info("Підтверджено ім’я роутера %s.", actual_name)
-        if query(router, MODE, "режим після скидання") != "advanced":
-            raise ProvisionError("Після скидання режим advanced не підтверджено.")
-        LOG.info("[8/8] Перевірка двох скриптів")
+            LOG.info("Імпорт підтверджено. Ім’я роутера — %s.", actual_name)
+        else:
+            LOG.info("Імпорт підтверджено.")
         names = args.scripts or discover_scripts(router)
+        LOG.info("[8/8] Перевіряємо запуск скриптів %s.", ", ".join(names))
         verify_scripts(router, names, args.script_check, args.script_wait, token)
         remove_staged_config(router, config_path)
     LOG.info("Готово. Роутер налаштовано. Підтверджено запуск обох скриптів.")
@@ -806,10 +786,11 @@ def main(default_settings=None):
     logging.getLogger("paramiko").setLevel(logging.CRITICAL)
     try:
         args = parse_args(default_settings)
-        logging.basicConfig(
-            level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s",
-            handlers=[logging.StreamHandler(), logging.FileHandler(args.log, encoding="utf-8")],
-        )
+        console = logging.StreamHandler()
+        console.setFormatter(logging.Formatter("%(message)s"))
+        file_log = logging.FileHandler(args.log, encoding="utf-8")
+        file_log.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s", datefmt="%Y-%m-%d %H:%M:%S"))
+        logging.basicConfig(level=logging.INFO, handlers=[console, file_log])
         if args.config is None:
             args.config = find_config_file(args.settings.absolute().parent)
         if not is_config_file(args.config):
@@ -817,11 +798,10 @@ def main(default_settings=None):
         source = args.config.read_bytes().decode("utf-8-sig")
         if not source.strip() or "\x00" in source:
             raise ProvisionError("Потрібен непорожній текстовий файл .rsc у UTF-8.")
-        LOG.info("Знайдено локальний файл конфігурації — %s", args.config)
+        LOG.info("Файл конфігурації — %s", args.config.name)
         with ExitStack() as cleanup:
             if args.settings is not None:
-                print("\nНалаштування роутера MikroTik\n")
-                print("1. Під'єднайте ПК кабелем до LAN-порту роутера та ввімкніть живлення.", flush=True)
+                print("Під’єднайте ПК до LAN-порту MikroTik і ввімкніть роутер.", flush=True)
             if args.settings is not None and sys.platform == "win32" and args.host == FACTORY_HOST:
                 prepared = wait_for_lan(lambda: prepare_windows_lan(args, source, cleanup))
                 if prepared is None:
@@ -830,8 +810,7 @@ def main(default_settings=None):
             else:
                 peers, local_address, keep_network = import_peers(args, source), None, None
             if args.settings is not None:
-                print("2. Знайдіть заводський пароль на коробці або на етикетці роутера.")
-                print("   Перевірте введений пароль перед Enter. Якщо пароль порожній, просто натисніть Enter.\n", flush=True)
+                print("Заводський пароль указано на роутері або коробці. Для порожнього пароля натисніть Enter.", flush=True)
                 current_password = input("Заводський пароль > ")
                 new_password = "admin"
             else:

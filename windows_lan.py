@@ -200,7 +200,6 @@ def temporary_address(adapter, reserved_addresses=()):
     if not candidates:
         raise LanSetupError("Усі тимчасові адреси в заводській підмережі зарезервовані для роутера.")
     address = _configure_temporary_address(adapter, candidates)
-    LOG.info("Windows · %s · додано тимчасову IPv4-адресу %s/24.", adapter.name, address)
     try:
         yield address
     finally:
@@ -212,8 +211,6 @@ Get-NetIPAddress -InterfaceIndex {index} -AddressFamily IPv4 -PolicyStore Active
 """)
         except LanSetupError as exc:
             LOG.warning("Тимчасова адреса %s має обмежений строк дії. Windows не підтвердила її видалення. %s", address, exc)
-        else:
-            LOG.info("Windows · тимчасову IPv4-адресу %s прибрано.", address)
 
 
 def is_elevated():
