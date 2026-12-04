@@ -1,0 +1,410 @@
+import argparse
+import base64
+import hashlib
+import io
+import logging
+import os
+from pathlib import Path
+import re
+import time
+import uuid
+
+import paramiko
+
+
+LOG = logging.getLogger("mikrotik")
+MODE = "[/system/device-mode/get mode]"
+UPTIME = "([:tonsec [/system/resource/get uptime]] / 1000000000)"
+VALUE = "MIKROTIK_VALUE="
+ACK = "MIKROTIK_ACCEPTED"
+ACTIVATION_SECONDS = 300
+POLL_SECONDS = 3
+
+
+class ProvisionError(Exception):
+    pass
+
+
+class HostKeyMismatch(ProvisionError):
+    def __init__(self, hostname, expected, actual):
+        self.actual = actual
+        super().__init__(
+            f"Ключ SSH {hostname} не збігається. Очікувався {expected}, отримано {actual}."
+        )
+
+
+class HostKey(paramiko.MissingHostKeyPolicy):
+    def __init__(self, expected):
+        self.expected = expected
+        self.fingerprint = None
+
+    def missing_host_key(self, client, hostname, key):
+        digest = hashlib.sha256(key.asbytes()).digest()
+        self.fingerprint = "SHA256:" + base64.b64encode(digest).decode().rstrip("=")
+        if self.expected and self.expected != self.fingerprint:
+            raise HostKeyMismatch(hostname, self.expected, self.fingerprint)
+
+
+def connect(address, password, expected_key):
+    host, port = address
+    client = paramiko.SSHClient()
+    key = HostKey(expected_key)
+    client.set_missing_host_key_policy(key)
+    try:
+        client.connect(
+            host, port=port, username="admin", password=password,
+            look_for_keys=False, allow_agent=False,
+            timeout=5, banner_timeout=5, auth_timeout=5, channel_timeout=10,
+        )
+    except Exception:
+        client.close()
+        raise
+    return client, key.fingerprint
+
+
+def ros_string(value):
+    escaped = []
+    for char in value:
+        if char in '\\"$':
+            escaped.append("\\" + char)
+        elif ord(char) < 32 or ord(char) == 127:
+            escaped.append(f"\\{ord(char):02X}")
+        else:
+            escaped.append(char)
+    return '"' + "".join(escaped) + '"'
+
+
+def read_available(channel):
+    stdout = channel.recv(32768) if channel.recv_ready() else b""
+    stderr = channel.recv_stderr(32768) if channel.recv_stderr_ready() else b""
+    return stdout, stderr
+
+
+def command(client, source, action, timeout=20):
+    # Drain both SSH streams. Keep only the tail because dry-run can echo the whole RSC.
+    output = bytearray()
+    deadline = time.monotonic() + timeout
+    with client.get_transport().open_session(timeout=10) as channel:
+        channel.settimeout(10)
+        channel.exec_command(source)
+        while time.monotonic() < deadline:
+            stdout, stderr = read_available(channel)
+            if stdout or stderr:
+                output.extend(stdout + stderr)
+                del output[:-16384]
+                continue
+            if channel.exit_status_ready():
+                break
+            time.sleep(0.05)
+        else:
+            raise ProvisionError(f"Сплив час виконання. Етап — {action}.")
+    return output.decode("utf-8", errors="replace")
+
+
+def checked(client, source, action, timeout=20):
+    output = command(client, f':onerror e in={{ {source}; :put "{ACK}"; }} do={{ :put "MIKROTIK_REJECTED"; }}',
+                     action, timeout)
+    if ACK not in output.splitlines():
+        # RouterOS error output could include the password or a line from the RSC.
+        raise ProvisionError(f"RouterOS не підтвердив операцію. Етап — {action}.")
+
+
+def query(client, expression, action):
+    output = command(client, f':put ("{VALUE}" . ({expression}))', action)
+    for line in output.splitlines():
+        if line.startswith(VALUE):
+            return line[len(VALUE):]
+    raise ProvisionError(f"RouterOS не повернув дані. Етап — {action}.")
+
+
+def uptime(client):
+    return int(query(client, UPTIME, "час роботи RouterOS"))
+
+
+def wait_for_router(address, password, key, seconds, ready, action, previous_key=None):
+    deadline = time.monotonic() + seconds
+    next_log = 0
+    while time.monotonic() < deadline:
+        candidate = None
+        try:
+            candidate, fingerprint = connect(address, password, key)
+            if ready(candidate):
+                result, candidate = candidate, None
+                LOG.info("SSH %s:%s готовий (%s). %s", *address, fingerprint, action)
+                return result
+            status = "SSH доступний, очікуємо завершення етапу"
+        except HostKeyMismatch as exc:
+            if exc.actual != previous_key:
+                raise
+            status = "SSH ще показує ключ до скидання"
+        except paramiko.AuthenticationException as exc:
+            raise ProvisionError(f"RouterOS відхилив новий пароль на {address[0]}:{address[1]}.") from exc
+        except (OSError, EOFError, paramiko.SSHException) as exc:
+            status = f"SSH поки недоступний ({type(exc).__name__})"
+        finally:
+            if candidate is not None:
+                candidate.close()
+        if time.monotonic() >= next_log:
+            LOG.info("%s:%s — %s. %s", *address, status, action)
+            next_log = time.monotonic() + 15
+        time.sleep(POLL_SECONDS)
+    raise ProvisionError(f"Сплив час очікування. Етап — {action}.")
+
+
+def request_advanced(channel):
+    channel.settimeout(10)
+    channel.exec_command("/system/device-mode/update mode=advanced activation-timeout=5m")
+    output = bytearray()
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        stdout, stderr = read_available(channel)
+        output.extend(stdout + stderr)
+        notice = output.decode("utf-8", errors="replace").lower()
+        if "too many" in notice or "cancel" in notice:
+            raise ProvisionError(f"RouterOS відхилив запит зміни режиму. {notice.strip()}")
+        if ("power" in notice or "button" in notice) and re.search(r"activat|confirm", notice):
+            LOG.info("RouterOS очікує фізичне підтвердження протягом 5 хвилин.")
+            LOG.info("Натисніть кнопку Mode/Reset за інструкцією моделі або вимкніть і ввімкніть живлення.")
+            return
+        if channel.exit_status_ready() and not (stdout or stderr):
+            break
+        time.sleep(0.05)
+    raise ProvisionError("RouterOS не підтвердив, що очікує фізичне підтвердження зміни режиму.")
+
+
+def reboot_to_advanced(client, address, password, key, mode, boot_wait):
+    if mode == "advanced":
+        before_uptime = uptime(client)
+        before_time = time.monotonic()
+        checked(client, ":execute { :delay 2s; /system/reboot; }", "перезавантаження")
+
+        def restarted(candidate):
+            expected_uptime = before_uptime + time.monotonic() - before_time
+            return uptime(candidate) < expected_uptime - 3
+
+        return wait_for_router(address, password, key, boot_wait, restarted, "перезавантаження")
+
+    with client.get_transport().open_session(timeout=10) as channel:
+        request_advanced(channel)
+        return wait_for_router(
+            address, password, key, ACTIVATION_SECONDS + boot_wait,
+            lambda candidate: query(candidate, MODE, "перевірка режиму") == "advanced",
+            "підтвердження та перезавантаження в режимі advanced",
+        )
+
+
+def stage_config(client, config, token, startup_delay, scripts):
+    header = f':delay {startup_delay}s\n:log info "provision-{token}-started"\n'
+    footer = []
+    for index, name in enumerate(scripts):
+        # Preserve evidence of startup runs if RouterOS later clears its runtime counters.
+        footer.append(
+            f':do {{ :local provisionId [/system/script/find where name={ros_string(name)}]; '
+            f':if ([:len $provisionId] = 1) do={{ '
+            f':if ([/system/script/get $provisionId run-count] > 0) do={{ '
+            f':log info "provision-{token}-script-{index}"; }}; }}; }}'
+        )
+    footer.append(f':log info "provision-{token}-ok"')
+    content = header.encode("ascii") + config + ("\n\n" + "\n".join(footer) + "\n").encode("utf-8")
+    with client.open_sftp() as sftp:
+        sftp.get_channel().settimeout(30)
+        directory = "flash/" if "flash" in sftp.listdir(".") else ""
+        config_path = f"{directory}provision-{token}.rsc"
+        try:
+            sftp.putfo(io.BytesIO(content), config_path, file_size=len(content), confirm=True)
+            with sftp.open(config_path, "rb") as uploaded:
+                if uploaded.read() != content:
+                    raise ProvisionError(f"Не збігаються дані після передачі {config_path}.")
+            LOG.info("SFTP перевірив %s (%d байтів)", config_path, len(content))
+            checked(client, f"/import file-name={ros_string(config_path)} verbose=yes dry-run",
+                    "перевірка синтаксису .rsc", timeout=90)
+        except (ProvisionError, OSError, EOFError, paramiko.SSHException):
+            try:
+                sftp.remove(config_path)
+            except FileNotFoundError:
+                pass
+            except (OSError, EOFError, paramiko.SSHException):
+                LOG.warning("Перевірте тимчасовий файл у RouterOS. %s", config_path)
+            raise
+    LOG.info("Перевірку синтаксису .rsc пройдено.")
+    return config_path
+
+
+def import_ready(client, token):
+    expression = (
+        f'([:len [/log/find where message="provision-{token}-ok"]] . "," . '
+        f'[:len [/log/find where message="provision-{token}-started"]] . "," . '
+        '[:len [/log/find where message~"error while running run-after-reset script"]])'
+    )
+    done, started, errors = map(int, query(client, expression, "результат імпорту").split(","))
+    if not done and started and errors:
+        raise ProvisionError(f"Імпорт .rsc перервався. Перегляньте Log у RouterOS після мітки provision-{token}-started.")
+    return done > 0
+
+
+def script_state(client, name, marker):
+    action = f"стан скрипта {name}"
+    name = ros_string(name)
+    ids = f"[/system/script/find where name={name}]"
+    output = command(
+        client,
+        f':local ids {ids}; '
+        f':if ([:len $ids] = 0) do={{ :put "{VALUE}missing"; }} else={{ '
+        f':put ("{VALUE}" . [/system/script/get $ids run-count] . "," . '
+        f'[/system/script/job/print count-only as-value where script={name}] . "," . '
+        f'[:len [/log/find where message={ros_string(marker)}]]); }}',
+        action,
+    )
+    for line in output.splitlines():
+        if line == VALUE + "missing":
+            return None
+        match = re.fullmatch(re.escape(VALUE) + r"(\d+),(\d+),(\d+)", line)
+        if match:
+            return int(match[1]), int(match[2]), int(match[3])
+    raise ProvisionError(f"RouterOS не повернув дані. Етап — {action}.")
+
+
+def verify_scripts(client, names, check, wait, token):
+    previous = {}
+    deadline = time.monotonic() + wait
+    while True:
+        states = {
+            name: script_state(client, name, f"provision-{token}-script-{index}")
+            for index, name in enumerate(names)
+        }
+        pending = []
+        for name, state in states.items():
+            if name not in previous or previous[name] != state:
+                if state is None:
+                    LOG.info("Скрипт %s поки відсутній", name)
+                else:
+                    LOG.info("Скрипт %s — запусків %d, активних задач %d, міток запуску після імпорту %d",
+                             name, *state)
+            if state is None or not (state[1] if check == "running" else state[0] or state[2]):
+                pending.append(name)
+        if not pending:
+            return
+        if time.monotonic() >= deadline:
+            raise ProvisionError(f"Не підтверджено запуск скриптів за {wait} с. {', '.join(pending)}")
+        previous = states
+        time.sleep(POLL_SECONDS)
+
+
+def provision(args, config):
+    initial = (args.host, args.port)
+    final = (args.after_host or args.host, args.after_port or args.port)
+    current_password = os.environ.get("MIKROTIK_INITIAL_PASSWORD", "")
+    new_password = os.environ.get("MIKROTIK_NEW_PASSWORD", "admin")
+    if not new_password:
+        raise ProvisionError("MIKROTIK_NEW_PASSWORD має містити новий пароль.")
+    token = uuid.uuid4().hex[:12]
+    LOG.info("Запуск %s · %s:%s → %s:%s · %s", token, *initial, *final, args.config)
+    LOG.info("[1/7] Підключення до RouterOS")
+    try:
+        client, fingerprint = connect(initial, current_password, args.initial_host_key)
+    except paramiko.AuthenticationException as exc:
+        raise ProvisionError("Початковий вхід відхилено. Перевірте MIKROTIK_INITIAL_PASSWORD.") from exc
+    with client:
+        version = query(client, "[/system/resource/get version]", "версія RouterOS")
+        board = query(client, "[/system/resource/get board-name]", "модель MikroTik")
+        LOG.info("%s, RouterOS %s, SSH %s", board, version, fingerprint)
+        match = re.match(r"(\d+)\.(\d+)", version)
+        if not match or tuple(map(int, match.groups())) < (7, 17):
+            raise ProvisionError("Потрібен RouterOS 7.17 або новіший.")
+        mode = query(client, MODE, "поточний режим")
+        if mode not in {"home", "basic", "advanced", "rose"}:
+            raise ProvisionError(f"Не розпізнано режим RouterOS. {mode}")
+        LOG.info("[2/7] Зміна пароля admin та перевірка нового входу")
+        if current_password != new_password:
+            checked(client, f"/user/set admin password={ros_string(new_password)}", "зміна пароля admin")
+    try:
+        client, _ = connect(initial, new_password, fingerprint)
+    except paramiko.AuthenticationException as exc:
+        raise ProvisionError("Вхід із новим паролем відхилено.") from exc
+    with client:
+        LOG.info("[3/7] Поточний режим %s. Підготовка перезавантаження", mode)
+        rebooted = reboot_to_advanced(client, initial, new_password, fingerprint, mode, args.boot_wait)
+    with rebooted:
+        mode = query(rebooted, MODE, "режим після перезавантаження")
+        if mode != "advanced":
+            raise ProvisionError(f"Після перезавантаження отримано режим {mode}. Очікувався advanced.")
+        LOG.info("[4/7] Підтверджено advanced. Передача .rsc та перевірка синтаксису")
+        config_path = stage_config(rebooted, config, token, args.startup_delay, args.scripts)
+        LOG.info("[5/7] Скидання з keep-users=yes і no-defaults=yes")
+        reset = f"/system/reset-configuration keep-users=yes no-defaults=yes run-after-reset={ros_string(config_path)}"
+        checked(rebooted, f":execute {{ :delay 2s; {reset}; }}", "відправлення команди скидання")
+    LOG.info("[6/7] Очікування імпорту .rsc після завантаження")
+    with wait_for_router(
+        final, new_password, args.after_host_key, args.boot_wait,
+        lambda candidate: import_ready(candidate, token), "імпорт після скидання",
+        previous_key=fingerprint,
+    ) as router:
+        if query(router, MODE, "режим після скидання") != "advanced":
+            raise ProvisionError("Після скидання режим advanced не підтверджено.")
+        LOG.info("[7/7] Перевірка двох скриптів")
+        verify_scripts(router, args.scripts, args.script_check, args.script_wait, token)
+        try:
+            with router.open_sftp() as sftp:
+                sftp.get_channel().settimeout(20)
+                sftp.remove(config_path)
+        except (OSError, EOFError, paramiko.SSHException) as exc:
+            LOG.warning("Тимчасовий файл потребує очищення в RouterOS. %s (%s)", config_path, type(exc).__name__)
+    LOG.info("Налаштування завершено. Маркер імпорту provision-%s-ok", token)
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(description="Первинне налаштування MikroTik RouterOS через SSH/SFTP.")
+    parser.add_argument("--host", default="192.168.88.1", help="початкова IP-адреса або DNS-ім’я")
+    parser.add_argument("--port", type=int, default=22, help="початковий порт SSH")
+    parser.add_argument("--after-host", help="IP-адреса або DNS-ім’я після імпорту")
+    parser.add_argument("--after-port", type=int, help="порт SSH після імпорту")
+    parser.add_argument("--initial-host-key", help="початковий відбиток SSH у форматі SHA256:…")
+    parser.add_argument("--after-host-key", help="окремий відбиток SSH після скидання, якщо відомий")
+    parser.add_argument("--config", type=Path, required=True, help="локальний шлях до файлу .rsc")
+    parser.add_argument("--scripts", nargs=2, required=True, metavar=("SCRIPT_1", "SCRIPT_2"))
+    parser.add_argument("--script-check", choices=("started", "running"), default="started")
+    parser.add_argument("--script-wait", type=int, default=120, help="секунди очікування запуску скриптів")
+    parser.add_argument("--boot-wait", type=int, default=240, help="секунди очікування після перезавантаження")
+    parser.add_argument("--startup-delay", type=int, default=10, help="затримка перед імпортом на роутері, секунди")
+    parser.add_argument("--log", type=Path, default=Path("mikrotik-provision.log"), help="локальний UTF-8 лог")
+    args = parser.parse_args()
+    if args.config.suffix.lower() != ".rsc" or not args.config.is_file():
+        parser.error("--config має вказувати на наявний файл .rsc")
+    if args.config.resolve() == args.log.resolve():
+        parser.error("файл .rsc і журнал мають різні шляхи")
+    if len(set(args.scripts)) != 2 or not all(name.strip() for name in args.scripts):
+        parser.error("--scripts вимагає дві різні непорожні назви")
+    for port in (args.port, args.after_port):
+        if port is not None and not 1 <= port <= 65535:
+            parser.error("порт SSH має бути в межах 1–65535")
+    if args.boot_wait < 15 or args.script_wait < 0 or not 0 <= args.startup_delay <= 60:
+        parser.error("--boot-wait >= 15, --script-wait >= 0, --startup-delay від 0 до 60")
+    for key in (args.initial_host_key, args.after_host_key):
+        if key and not re.fullmatch(r"SHA256:[A-Za-z0-9+/]{43}", key):
+            parser.error("відбиток SSH має бути у форматі SHA256:… без завершальних знаків =")
+    return args
+
+
+def main():
+    args = parse_args()
+    logging.getLogger("paramiko").setLevel(logging.CRITICAL)
+    try:
+        logging.basicConfig(
+            level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s",
+            handlers=[logging.StreamHandler(), logging.FileHandler(args.log, encoding="utf-8")],
+        )
+        source = args.config.read_bytes().decode("utf-8-sig")
+        if not source.strip() or "\x00" in source:
+            raise ProvisionError("Потрібен непорожній текстовий файл .rsc у UTF-8.")
+        provision(args, source.encode("utf-8"))
+    except KeyboardInterrupt:
+        LOG.error("Виконання перервано.")
+        return 130
+    except (ProvisionError, OSError, ValueError, EOFError, paramiko.SSHException) as exc:
+        LOG.error("%s", exc)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
