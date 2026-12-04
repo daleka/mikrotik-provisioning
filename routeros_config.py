@@ -39,11 +39,12 @@ class NumberedIdentity:
 @dataclass(frozen=True)
 class _Word:
     text: str
+    start: int
     end: int
 
 
 def _joined_word(parts):
-    return _Word("".join(part[0] for part in parts), parts[-1].end())
+    return _Word("".join(part[0] for part in parts), parts[0].start(), parts[-1].end())
 
 
 def _command_words(source):
@@ -63,6 +64,8 @@ def _command_words(source):
         if groups:
             if token == groups[-1]:
                 groups.pop()
+                if not groups:
+                    word.append(match)
             continue
 
         if len(token) > 1 and token.startswith("\\"):
@@ -102,13 +105,25 @@ def _menu_arguments(source, menu, verb):
             yield words[1:]
 
 
-def numbered_identity(source: str) -> NumberedIdentity | None:
-    """Find an explicit, numbered identity in a top-level static RouterOS export."""
-    names = [
+def _identity_name_words(source):
+    return [
         word
         for words in _menu_arguments(source, ("system", "identity"), "set")
         for word in words if word.text.startswith("name=")
     ]
+
+
+def override_identity_name(source, quoted_name):
+    assignment = f"name={quoted_name}"
+    for word in reversed(_identity_name_words(source)):
+        source = source[:word.start] + assignment + source[word.end:]
+    # Apply the selected name even if there was no top-level identity command.
+    return source + f"\n\n/system/identity/set {assignment}\n"
+
+
+def numbered_identity(source: str) -> NumberedIdentity | None:
+    """Find an explicit, numbered identity in a top-level static RouterOS export."""
+    names = _identity_name_words(source)
     for word in names:
         name = word.text.removeprefix("name=")
         quoted = name.startswith('"') and name.endswith('"')

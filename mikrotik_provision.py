@@ -17,8 +17,8 @@ import uuid
 
 import paramiko
 
-from identity_sequence import IdentitySequenceError, allocate_identity
-from routeros_config import IdentityConfigError, numbered_identity, static_ipv4_addresses
+from identity_sequence import IdentitySequenceError, SeriesName, allocate_identity, check_exact_identity
+from routeros_config import IdentityConfigError, numbered_identity, override_identity_name, static_ipv4_addresses
 from routeros_release import ReleaseError, download_packages, stable_release, version_key
 from windows_lan import (
     FACTORY_HOST,
@@ -43,6 +43,7 @@ NETWORK_RETRY_SECONDS = 15
 LEASE_REFRESH_SECONDS = 15 * 60
 SEQUENCE_FILE = "router-sequence.sqlite3"
 DEFAULT_LOG_FILE = "mikrotik-provision.log"
+FIRST_NAME_PROMPT = "Початкова назва роутера > "
 FACTORY_PASSWORD_PROMPT = "Заводський пароль > "
 NEXT_ROUTER_PROMPT = "Під’єднайте наступний роутер, введіть Y і натисніть Enter. > "
 
@@ -506,13 +507,16 @@ def remove_staged_config(client, config_path):
         LOG.warning("Тимчасовий файл потребує очищення в RouterOS. %s (%s)", config_path, type(exc).__name__)
 
 
-def stage_numbered_config(client, source, identity, sequence_file, token, startup_delay):
-    router_id = router_sequence_key(client)
+def stage_numbered_config(client, source, identity, sequence_file, token, startup_delay, *, exact=False, router_id=None):
+    if router_id is None:
+        router_id = router_sequence_key(client)
     config_path = None
     try:
-        with allocate_identity(sequence_file, identity.prefix, identity.number, identity.width, router_id) as name:
-            config = identity.replace(source, name).encode("utf-8")
-            config_path = stage_config(client, config, token, startup_delay)
+        with allocate_identity(
+            sequence_file, identity.prefix, identity.number, identity.width, router_id, exact=exact,
+        ) as name:
+            config = override_identity_name(source, ros_string(name)) if exact else identity.replace(source, name)
+            config_path = stage_config(client, config.encode("utf-8"), token, startup_delay)
     except IdentitySequenceError:
         if config_path is not None:
             remove_staged_config(client, config_path)
@@ -603,10 +607,10 @@ def import_peers(args, source, adapter=None):
 
 
 def provision(args, config, current_password, new_password, *, peers=None, source_address=None, keep_network=None,
-              completed_key=None):
+              completed_key=None, requested_identity=None):
     initial = (args.host, args.port)
     source = config.decode("utf-8")
-    identity = numbered_identity(source)
+    identity = requested_identity or numbered_identity(source)
     sequence_file = (args.settings or args.config).absolute().with_name(SEQUENCE_FILE)
     if peers is None:
         peers = import_peers(args, source)
@@ -637,12 +641,16 @@ def provision(args, config, current_password, new_password, *, peers=None, sourc
             current_password = input(FACTORY_PASSWORD_PROMPT)
         else:
             break
+    router_id = None
     with client:
         version = query(client, "[/system/resource/get version]", "версія RouterOS")
         board = query(client, "[/system/resource/get board-name]", "модель MikroTik")
         match = re.match(r"(\d+)\.(\d+)", version)
         if not match or tuple(map(int, match.groups())) < (7, 17):
             raise ProvisionError(f"{board}, RouterOS {version}. Потрібен RouterOS 7.17 або новіший.")
+        if requested_identity is not None:
+            router_id = router_sequence_key(client)
+            check_exact_identity(sequence_file, requested_identity, router_id)
         if current_password != new_password:
             checked(client, f"/user/set admin password={ros_string(new_password)}", "зміна пароля admin")
     try:
@@ -681,6 +689,7 @@ def provision(args, config, current_password, new_password, *, peers=None, sourc
         else:
             config_path, assigned_name = stage_numbered_config(
                 rebooted, source, identity, sequence_file, token, args.startup_delay,
+                exact=requested_identity is not None, router_id=router_id,
             )
         LOG.info("[6/8] Скидаємо конфігурацію й перезавантажуємо роутер.")
         reset = f"/system/reset-configuration keep-users=yes no-defaults=yes run-after-reset={ros_string(config_path)}"
@@ -830,6 +839,16 @@ def append_log(path):
     logging.getLogger().addHandler(handler)
 
 
+def read_first_router_name():
+    print("Введіть назву першого роутера з числом у кінці, наприклад S-10945.", flush=True)
+    while True:
+        name = input(FIRST_NAME_PROMPT).strip()
+        try:
+            return SeriesName.parse(name)
+        except IdentitySequenceError as exc:
+            LOG.warning("%s", exc)
+
+
 def wait_for_next_router():
     try:
         while input(NEXT_ROUTER_PROMPT).strip().casefold() != "y":
@@ -865,6 +884,7 @@ def main(default_settings=None):
         current_password = None if interactive else os.environ.get("MIKROTIK_INITIAL_PASSWORD", "")
         new_password = "admin" if interactive else os.environ.get("MIKROTIK_NEW_PASSWORD", "admin")
         completed_key = None
+        requested_identity = None
         while True:
             with ExitStack() as cleanup:
                 if interactive and sys.platform == "win32" and args.host == FACTORY_HOST:
@@ -874,12 +894,15 @@ def main(default_settings=None):
                     peers, local_address, keep_network = prepared
                 else:
                     peers, local_address, keep_network = import_peers(args, source), None, None
+                if default_settings is not None and requested_identity is None:
+                    requested_identity = read_first_router_name()
                 completed_key = provision(
                     args, config, current_password, new_password, peers=peers, source_address=local_address,
-                    keep_network=keep_network, completed_key=completed_key,
+                    keep_network=keep_network, completed_key=completed_key, requested_identity=requested_identity,
                 )
             if default_settings is None or not wait_for_next_router():
                 break
+            requested_identity = requested_identity.next()
     except KeyboardInterrupt:
         message = "Виконання перервано."
         result = 130
