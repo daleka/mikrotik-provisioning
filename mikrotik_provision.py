@@ -1,17 +1,22 @@
 import argparse
 import base64
+from contextlib import ExitStack
 import hashlib
 import io
+from ipaddress import IPv4Address, IPv4Network
 import json
 import logging
 import os
 from pathlib import Path
 import re
+import socket
 import sys
 import time
 import uuid
 
 import paramiko
+
+from windows_lan import FACTORY_HOST, LanSetupError, find_adapter, is_elevated, relaunch_elevated, temporary_address
 
 
 LOG = logging.getLogger("mikrotik")
@@ -47,19 +52,25 @@ class HostKey(paramiko.MissingHostKeyPolicy):
             raise HostKeyMismatch(hostname, self.expected, self.fingerprint)
 
 
-def connect(address, password, expected_key):
+def connect(address, password, expected_key, *, source_address=None):
     host, port = address
     client = paramiko.SSHClient()
     key = HostKey(expected_key)
     client.set_missing_host_key_policy(key)
+    connection = None
     try:
+        if source_address:
+            connection = socket.create_connection(address, timeout=5, source_address=(source_address, 0))
         client.connect(
             host, port=port, username="admin", password=password,
             look_for_keys=False, allow_agent=False,
             timeout=5, banner_timeout=5, auth_timeout=5, channel_timeout=10,
+            sock=connection,
         )
     except Exception:
         client.close()
+        if connection is not None:
+            connection.close()
         raise
     return client, key.fingerprint
 
@@ -123,13 +134,14 @@ def uptime(client):
     return int(query(client, UPTIME, "час роботи RouterOS"))
 
 
-def wait_for_router(address, password, key, seconds, action, ready=None, *, previous_key=None, auth_hint=None):
+def wait_for_router(address, password, key, seconds, action, ready=None, *, previous_key=None, auth_hint=None,
+                    source_address=None):
     deadline = time.monotonic() + seconds
     next_log = 0
     while time.monotonic() < deadline:
         candidate = None
         try:
-            candidate, fingerprint = connect(address, password, key)
+            candidate, fingerprint = connect(address, password, key, source_address=source_address)
             if ready is None or ready(candidate):
                 result, candidate = candidate, None
                 LOG.info("SSH %s:%s готовий (%s). %s", *address, fingerprint, action)
@@ -175,7 +187,7 @@ def request_advanced(channel):
     raise ProvisionError("RouterOS не підтвердив, що очікує фізичне підтвердження зміни режиму.")
 
 
-def reboot_to_advanced(client, address, password, key, mode, boot_wait):
+def reboot_to_advanced(client, address, password, key, mode, boot_wait, *, source_address=None):
     if mode == "advanced":
         before_uptime = uptime(client)
         before_time = time.monotonic()
@@ -185,7 +197,9 @@ def reboot_to_advanced(client, address, password, key, mode, boot_wait):
             expected_uptime = before_uptime + time.monotonic() - before_time
             return uptime(candidate) < expected_uptime - 3
 
-        return wait_for_router(address, password, key, boot_wait, "перезавантаження", restarted)
+        return wait_for_router(
+            address, password, key, boot_wait, "перезавантаження", restarted, source_address=source_address,
+        )
 
     with client.get_transport().open_session(timeout=10) as channel:
         request_advanced(channel)
@@ -193,6 +207,7 @@ def reboot_to_advanced(client, address, password, key, mode, boot_wait):
             address, password, key, ACTIVATION_SECONDS + boot_wait,
             "підтвердження та перезавантаження в режимі advanced",
             lambda candidate: query(candidate, MODE, "перевірка режиму") == "advanced",
+            source_address=source_address,
         )
 
 
@@ -308,7 +323,14 @@ def verify_scripts(client, names, check, wait, token):
         time.sleep(POLL_SECONDS)
 
 
-def provision(args, config, current_password, new_password):
+def factory_subnet(host):
+    try:
+        return IPv4Address(host) in IPv4Network(f"{FACTORY_HOST}/24", strict=False)
+    except ValueError:
+        return False
+
+
+def provision(args, config, current_password, new_password, *, source_address=None):
     initial = (args.host, args.port)
     final = (args.after_host or args.host, args.after_port or args.port)
     if not new_password:
@@ -321,6 +343,7 @@ def provision(args, config, current_password, new_password):
         auth_hint = "Роутер відхилив пароль. Звірте його з коробкою або етикеткою та запустіть програму знову."
     client, fingerprint = wait_for_router(
         initial, current_password, args.initial_host_key, args.boot_wait, "початкове підключення", auth_hint=auth_hint,
+        source_address=source_address,
     )
     with client:
         version = query(client, "[/system/resource/get version]", "версія RouterOS")
@@ -336,12 +359,14 @@ def provision(args, config, current_password, new_password):
         if current_password != new_password:
             checked(client, f"/user/set admin password={ros_string(new_password)}", "зміна пароля admin")
     try:
-        client, _ = connect(initial, new_password, fingerprint)
+        client, _ = connect(initial, new_password, fingerprint, source_address=source_address)
     except paramiko.AuthenticationException as exc:
         raise ProvisionError("Вхід із новим паролем відхилено.") from exc
     with client:
         LOG.info("[3/7] Поточний режим %s. Підготовка перезавантаження", mode)
-        rebooted, _ = reboot_to_advanced(client, initial, new_password, fingerprint, mode, args.boot_wait)
+        rebooted, _ = reboot_to_advanced(
+            client, initial, new_password, fingerprint, mode, args.boot_wait, source_address=source_address,
+        )
     with rebooted:
         mode = query(rebooted, MODE, "режим після перезавантаження")
         if mode != "advanced":
@@ -356,6 +381,7 @@ def provision(args, config, current_password, new_password):
         final, new_password, args.after_host_key, args.boot_wait,
         "імпорт після скидання", lambda candidate: import_ready(candidate, token),
         previous_key=fingerprint,
+        source_address=source_address if factory_subnet(final[0]) else None,
     )
     with router:
         if query(router, MODE, "режим після скидання") != "advanced":
@@ -430,7 +456,7 @@ def parse_args(default_settings=None):
     parser = argparse.ArgumentParser(
         description="Первинне налаштування MikroTik RouterOS через SSH/SFTP.", parents=[settings_parser]
     )
-    parser.add_argument("--host", default="192.168.88.1", help="початкова IP-адреса або DNS-ім’я")
+    parser.add_argument("--host", default=FACTORY_HOST, help="початкова IP-адреса або DNS-ім’я")
     parser.add_argument("--port", type=int, default=22, help="початковий порт SSH")
     parser.add_argument("--after-host", help="IP-адреса або DNS-ім’я після імпорту")
     parser.add_argument("--after-port", type=int, help="порт SSH після імпорту")
@@ -495,21 +521,31 @@ def main(default_settings=None):
         if not source.strip() or "\x00" in source:
             raise ProvisionError("Потрібен непорожній текстовий файл .rsc у UTF-8.")
         LOG.info("Файл конфігурації — %s", args.config)
-        if args.settings is not None:
-            print("\nНалаштування роутера MikroTik\n")
-            print("1. Під'єднайте ПК кабелем до LAN-порту роутера та ввімкніть живлення.")
-            print("2. Знайдіть заводський пароль на коробці або на етикетці роутера.")
-            print("   Перевірте введений пароль перед Enter. Якщо пароль порожній, просто натисніть Enter.\n", flush=True)
-            current_password = input("Заводський пароль > ")
-            new_password = "admin"
-        else:
-            current_password = os.environ.get("MIKROTIK_INITIAL_PASSWORD", "")
-            new_password = os.environ.get("MIKROTIK_NEW_PASSWORD", "admin")
-        provision(args, source.encode("utf-8"), current_password, new_password)
+        with ExitStack() as cleanup:
+            local_address = None
+            if args.settings is not None:
+                print("\nНалаштування роутера MikroTik\n")
+                print("1. Під'єднайте ПК кабелем до LAN-порту роутера та ввімкніть живлення.", flush=True)
+                if sys.platform == "win32" and args.host == FACTORY_HOST:
+                    adapter = find_adapter()
+                    if adapter is not None:
+                        if not is_elevated():
+                            LOG.info("Підтвердьте запит Windows, щоб додати тимчасову IP-адресу для MikroTik.")
+                            relaunch_elevated()
+                            return 0
+                        local_address = cleanup.enter_context(temporary_address(adapter, args.after_host))
+                print("2. Знайдіть заводський пароль на коробці або на етикетці роутера.")
+                print("   Перевірте введений пароль перед Enter. Якщо пароль порожній, просто натисніть Enter.\n", flush=True)
+                current_password = input("Заводський пароль > ")
+                new_password = "admin"
+            else:
+                current_password = os.environ.get("MIKROTIK_INITIAL_PASSWORD", "")
+                new_password = os.environ.get("MIKROTIK_NEW_PASSWORD", "admin")
+            provision(args, source.encode("utf-8"), current_password, new_password, source_address=local_address)
     except KeyboardInterrupt:
         LOG.error("Виконання перервано.")
         return 130
-    except (ProvisionError, OSError, ValueError, EOFError, paramiko.SSHException) as exc:
+    except (LanSetupError, ProvisionError, OSError, ValueError, EOFError, paramiko.SSHException) as exc:
         LOG.error("Налаштування зупинено. %s", exc)
         return 1
     return 0
