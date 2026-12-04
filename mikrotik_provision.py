@@ -1,5 +1,6 @@
 import argparse
 import base64
+from getpass import getpass
 import hashlib
 import io
 import logging
@@ -290,11 +291,9 @@ def verify_scripts(client, names, check, wait, token):
         time.sleep(POLL_SECONDS)
 
 
-def provision(args, config):
+def provision(args, config, current_password, new_password):
     initial = (args.host, args.port)
     final = (args.after_host or args.host, args.after_port or args.port)
-    current_password = os.environ.get("MIKROTIK_INITIAL_PASSWORD", "")
-    new_password = os.environ.get("MIKROTIK_NEW_PASSWORD", "admin")
     if not new_password:
         raise ProvisionError("MIKROTIK_NEW_PASSWORD має містити новий пароль.")
     token = uuid.uuid4().hex[:12]
@@ -352,23 +351,53 @@ def provision(args, config):
     LOG.info("Налаштування завершено. Маркер імпорту provision-%s-ok", token)
 
 
+def is_config_file(path):
+    return path is not None and path.suffix.lower() == ".rsc" and path.is_file()
+
+
+def interactive_settings(args):
+    print("Первинне налаштування MikroTik")
+    print("Підключіть ПК напряму до LAN-порту роутера. Сценарій скине конфігурацію і застосує ваш файл.\n")
+    while args.config is None:
+        value = input("Шлях до .rsc [router.rsc] > ").strip().strip('"')
+        path = Path(value or "router.rsc")
+        if is_config_file(path):
+            args.config = path
+        else:
+            print("Укажіть шлях до наявного файлу .rsc.")
+    while args.scripts is None:
+        names = [input(f"Назва скрипта {number} у System > Scripts > ").strip() for number in (1, 2)]
+        if all(names) and names[0] != names[1]:
+            args.scripts = names
+        else:
+            print("Введіть дві різні непорожні назви.")
+    args.host = input(f"Початкова IP-адреса [{args.host}] > ").strip() or args.host
+    if args.after_host is None:
+        args.after_host = input("IP-адреса після імпорту [Enter, якщо та сама] > ").strip() or None
+
+
 def parse_args():
     parser = argparse.ArgumentParser(description="Первинне налаштування MikroTik RouterOS через SSH/SFTP.")
+    parser.add_argument("--interactive", action="store_true", help="запитати налаштування у вікні запуску")
     parser.add_argument("--host", default="192.168.88.1", help="початкова IP-адреса або DNS-ім’я")
     parser.add_argument("--port", type=int, default=22, help="початковий порт SSH")
     parser.add_argument("--after-host", help="IP-адреса або DNS-ім’я після імпорту")
     parser.add_argument("--after-port", type=int, help="порт SSH після імпорту")
     parser.add_argument("--initial-host-key", help="початковий відбиток SSH у форматі SHA256:…")
     parser.add_argument("--after-host-key", help="окремий відбиток SSH після скидання, якщо відомий")
-    parser.add_argument("--config", type=Path, required=True, help="локальний шлях до файлу .rsc")
-    parser.add_argument("--scripts", nargs=2, required=True, metavar=("SCRIPT_1", "SCRIPT_2"))
+    parser.add_argument("--config", type=Path, help="локальний шлях до файлу .rsc")
+    parser.add_argument("--scripts", nargs=2, metavar=("SCRIPT_1", "SCRIPT_2"))
     parser.add_argument("--script-check", choices=("started", "running"), default="started")
     parser.add_argument("--script-wait", type=int, default=120, help="секунди очікування запуску скриптів")
     parser.add_argument("--boot-wait", type=int, default=240, help="секунди очікування після перезавантаження")
     parser.add_argument("--startup-delay", type=int, default=10, help="затримка перед імпортом на роутері, секунди")
     parser.add_argument("--log", type=Path, default=Path("mikrotik-provision.log"), help="локальний UTF-8 лог")
     args = parser.parse_args()
-    if args.config.suffix.lower() != ".rsc" or not args.config.is_file():
+    if args.interactive:
+        interactive_settings(args)
+    elif args.config is None or args.scripts is None:
+        parser.error("укажіть --config і --scripts або скористайтеся --interactive")
+    if not is_config_file(args.config):
         parser.error("--config має вказувати на наявний файл .rsc")
     if args.config.resolve() == args.log.resolve():
         parser.error("файл .rsc і журнал мають різні шляхи")
@@ -386,9 +415,9 @@ def parse_args():
 
 
 def main():
-    args = parse_args()
     logging.getLogger("paramiko").setLevel(logging.CRITICAL)
     try:
+        args = parse_args()
         logging.basicConfig(
             level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s",
             handlers=[logging.StreamHandler(), logging.FileHandler(args.log, encoding="utf-8")],
@@ -396,7 +425,15 @@ def main():
         source = args.config.read_bytes().decode("utf-8-sig")
         if not source.strip() or "\x00" in source:
             raise ProvisionError("Потрібен непорожній текстовий файл .rsc у UTF-8.")
-        provision(args, source.encode("utf-8"))
+        current_password = os.environ.get("MIKROTIK_INITIAL_PASSWORD")
+        new_password = os.environ.get("MIKROTIK_NEW_PASSWORD")
+        if args.interactive and current_password is None:
+            current_password = getpass("Заводський пароль [Enter, якщо порожній] > ")
+        if new_password is None:
+            new_password = "admin"
+            if args.interactive:
+                new_password = getpass("Новий пароль [admin] > ") or new_password
+        provision(args, source.encode("utf-8"), current_password or "", new_password)
     except KeyboardInterrupt:
         LOG.error("Виконання перервано.")
         return 130
