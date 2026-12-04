@@ -1,6 +1,5 @@
 import argparse
 import base64
-from getpass import getpass
 import hashlib
 import io
 import json
@@ -500,8 +499,8 @@ def main(default_settings=None):
             print("\nНалаштування роутера MikroTik\n")
             print("1. Під'єднайте ПК кабелем до LAN-порту роутера та ввімкніть живлення.")
             print("2. Знайдіть заводський пароль на коробці або на етикетці роутера.")
-            print("   Введення приховане. Якщо заводський пароль порожній, натисніть Enter.\n", flush=True)
-            current_password = getpass("Заводський пароль > ")
+            print("   Перевірте введений пароль перед Enter. Якщо пароль порожній, просто натисніть Enter.\n", flush=True)
+            current_password = input("Заводський пароль > ")
             new_password = "admin"
         else:
             current_password = os.environ.get("MIKROTIK_INITIAL_PASSWORD", "")
