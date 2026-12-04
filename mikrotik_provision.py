@@ -17,7 +17,8 @@ import uuid
 
 import paramiko
 
-from routeros_config import static_ipv4_addresses
+from identity_sequence import IdentitySequenceError, allocate_identity
+from routeros_config import IdentityConfigError, numbered_identity, static_ipv4_addresses
 from routeros_release import ReleaseError, download_packages, stable_release, version_key
 from windows_lan import FACTORY_HOST, LanSetupError, find_adapter, is_elevated, relaunch_elevated, temporary_address
 
@@ -29,6 +30,7 @@ VALUE = "MIKROTIK_VALUE="
 ACK = "MIKROTIK_ACCEPTED"
 ACTIVATION_SECONDS = 300
 POLL_SECONDS = 3
+SEQUENCE_FILE = "router-sequence.sqlite3"
 
 
 class ProvisionError(Exception):
@@ -367,6 +369,44 @@ def stage_config(client, config, token, startup_delay):
     return config_path
 
 
+def router_sequence_key(client):
+    for menu in ("routerboard", "license"):
+        output = command(client, f"/system/{menu}/print", "визначення ідентифікатора роутера")
+        match = re.search(
+            r'(?m)^[ \t]*(serial-number|software-id|system-id):[ \t]*"?([A-Za-z0-9_+/=-]+)"?[ \t\r]*$',
+            output,
+        )
+        if match:
+            return hashlib.sha256(f"{match[1]}:{match[2]}".encode("ascii")).hexdigest()
+    raise ProvisionError("Не вдалося визначити серійний номер або ідентифікатор RouterOS для нумерації.")
+
+
+def remove_staged_config(client, config_path):
+    try:
+        with client.open_sftp() as sftp:
+            sftp.get_channel().settimeout(20)
+            sftp.remove(config_path)
+    except FileNotFoundError:
+        pass
+    except (OSError, EOFError, paramiko.SSHException) as exc:
+        LOG.warning("Тимчасовий файл потребує очищення в RouterOS. %s (%s)", config_path, type(exc).__name__)
+
+
+def stage_numbered_config(client, source, identity, sequence_file, token, startup_delay):
+    router_id = router_sequence_key(client)
+    config_path = None
+    try:
+        with allocate_identity(sequence_file, identity.prefix, identity.number, identity.width, router_id) as name:
+            LOG.info("Ім’я цього роутера під час імпорту — %s.", name)
+            config = identity.replace(source, name).encode("utf-8")
+            config_path = stage_config(client, config, token, startup_delay)
+    except IdentitySequenceError:
+        if config_path is not None:
+            remove_staged_config(client, config_path)
+        raise
+    return config_path, name
+
+
 def import_ready(client, token):
     expression = (
         f'([:len [/log/find where message="provision-{token}-ok"]] . "," . '
@@ -496,8 +536,11 @@ def import_peers(args, source, adapter=None):
 
 def provision(args, config, current_password, new_password, *, peers=None, source_address=None):
     initial = (args.host, args.port)
+    source = config.decode("utf-8")
+    identity = numbered_identity(source)
+    sequence_file = (args.settings or args.config).absolute().with_name(SEQUENCE_FILE)
     if peers is None:
-        peers = import_peers(args, config.decode("utf-8"))
+        peers = import_peers(args, source)
     peers = tuple((address, bind or (source_address if factory_subnet(address[0]) else None)) for address, bind in peers)
     post_import = ", ".join(f"{host}:{port}" for (host, port), _ in peers)
     if not new_password:
@@ -544,7 +587,13 @@ def provision(args, config, current_password, new_password, *, peers=None, sourc
         if mode != "advanced":
             raise ProvisionError(f"Після перезавантаження отримано режим {mode}. Очікувався advanced.")
         LOG.info("[5/8] Підтверджено advanced. Передача .rsc та перевірка синтаксису")
-        config_path = stage_config(rebooted, config, token, args.startup_delay)
+        assigned_name = None
+        if identity is None:
+            config_path = stage_config(rebooted, config, token, args.startup_delay)
+        else:
+            config_path, assigned_name = stage_numbered_config(
+                rebooted, source, identity, sequence_file, token, args.startup_delay,
+            )
         LOG.info("[6/8] Скидання з keep-users=yes і no-defaults=yes")
         reset = f"/system/reset-configuration keep-users=yes no-defaults=yes run-after-reset={ros_string(config_path)}"
         checked(rebooted, f":execute {{ :delay 2s; {reset}; }}", "відправлення команди скидання")
@@ -562,17 +611,17 @@ def provision(args, config, current_password, new_password, *, peers=None, sourc
         ) from exc
     with router:
         LOG.info("Імпорт .rsc підтверджено за міткою provision-%s-ok.", token)
+        if assigned_name is not None:
+            actual_name = query(router, "[/system/identity/get name]", "ім’я роутера після імпорту")
+            if actual_name != assigned_name:
+                raise ProvisionError(f"Після імпорту ім’я роутера {actual_name!r}. Очікувалось {assigned_name!r}.")
+            LOG.info("Підтверджено ім’я роутера %s.", actual_name)
         if query(router, MODE, "режим після скидання") != "advanced":
             raise ProvisionError("Після скидання режим advanced не підтверджено.")
         LOG.info("[8/8] Перевірка двох скриптів")
         names = args.scripts or discover_scripts(router)
         verify_scripts(router, names, args.script_check, args.script_wait, token)
-        try:
-            with router.open_sftp() as sftp:
-                sftp.get_channel().settimeout(20)
-                sftp.remove(config_path)
-        except (OSError, EOFError, paramiko.SSHException) as exc:
-            LOG.warning("Тимчасовий файл потребує очищення в RouterOS. %s (%s)", config_path, type(exc).__name__)
+        remove_staged_config(router, config_path)
     LOG.info("Готово. Роутер налаштовано. Підтверджено запуск обох скриптів.")
 
 
@@ -665,6 +714,9 @@ def parse_args(default_settings=None):
         parser.error("журнал не може мати розширення .rsc")
     if args.settings is not None and args.settings.resolve() == args.log.resolve():
         parser.error("файл налаштувань і журнал мають різні шляхи")
+    sequence_file = (args.settings or args.config).absolute().with_name(SEQUENCE_FILE)
+    if sequence_file.resolve() == args.log.resolve():
+        parser.error(f"назва {SEQUENCE_FILE} використовується для нумерації роутерів")
     if args.scripts:
         if len(args.scripts) != 2 or not all(isinstance(name, str) and name.strip() for name in args.scripts):
             parser.error("параметр scripts вимагає дві непорожні назви")
@@ -727,7 +779,8 @@ def main(default_settings=None):
     except KeyboardInterrupt:
         LOG.error("Виконання перервано.")
         return 130
-    except (LanSetupError, ProvisionError, ReleaseError, OSError, ValueError, EOFError, paramiko.SSHException) as exc:
+    except (IdentityConfigError, IdentitySequenceError, LanSetupError, ProvisionError, ReleaseError,
+            OSError, ValueError, EOFError, paramiko.SSHException) as exc:
         LOG.error("Налаштування зупинено. %s", exc)
         return 1
     return 0
