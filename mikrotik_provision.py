@@ -45,7 +45,7 @@ SEQUENCE_FILE = "router-sequence.sqlite3"
 DEFAULT_LOG_FILE = "mikrotik-provision.log"
 FIRST_NAME_PROMPT = "Початкова назва роутера > "
 FACTORY_PASSWORD_PROMPT = "Заводський пароль > "
-NEXT_ROUTER_PROMPT = "Під’єднайте наступний роутер, введіть Y і натисніть Enter. > "
+NEXT_ROUTER_PROMPT = "Під’єднайте наступний роутер і натисніть Enter. > "
 
 
 class ProvisionError(Exception):
@@ -851,7 +851,7 @@ def read_first_router_name():
 
 def wait_for_next_router():
     try:
-        while input(NEXT_ROUTER_PROMPT).strip().casefold() != "y":
+        while input(NEXT_ROUTER_PROMPT):
             pass
     except EOFError:
         return False
