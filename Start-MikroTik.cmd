@@ -5,6 +5,8 @@ set "launcher_result=1"
 pushd "%~dp0"
 if errorlevel 1 goto :folder_error
 
+if exist "01-Start-MikroTik.exe" goto :run_standalone
+
 set "launcher_python=runtime\python.exe"
 if exist "%launcher_python%" goto :run
 
@@ -38,9 +40,15 @@ if errorlevel 1 goto :dependency_error
 set "launcher_result=%errorlevel%"
 goto :finish
 
+:run_standalone
+".\01-Start-MikroTik.exe"
+set "launcher_result=%errorlevel%"
+popd
+exit /b %launcher_result%
+
 :python_missing
-echo Download and extract the Windows x64 program archive:
-echo https://github.com/daleka/mikrotik-provisioning/releases/download/v1.2.0/MikroTik-Provisioning-v1.2.0-Windows-x64.zip
+echo Download and extract the current GitHub ZIP. It includes 01-Start-MikroTik.exe.
+echo https://github.com/daleka/mikrotik-provisioning/archive/refs/heads/main.zip
 goto :finish
 
 :venv_error
