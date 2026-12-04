@@ -5,6 +5,9 @@ set "launcher_result=1"
 pushd "%~dp0"
 if errorlevel 1 goto :folder_error
 
+set "launcher_python=runtime\python.exe"
+if exist "%launcher_python%" goto :run
+
 set "launcher_python=.venv\Scripts\python.exe"
 if exist "%launcher_python%" goto :check_dependencies
 
@@ -36,7 +39,8 @@ set "launcher_result=%errorlevel%"
 goto :finish
 
 :python_missing
-echo Python 3 is required. Install it from https://www.python.org/downloads/windows/
+echo This source archive requires Python 3. For Windows x64, use the portable ZIP:
+echo https://github.com/daleka/mikrotik-provisioning/releases/latest
 goto :finish
 
 :venv_error
