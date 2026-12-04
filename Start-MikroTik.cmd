@@ -60,11 +60,13 @@ echo Could not install dependencies. Check the error above and your Internet acc
 
 :finish
 popd
-echo.
-timeout /t 12 /nobreak >nul 2>&1
-exit /b %launcher_result%
+goto :hold
 
 :folder_error
 echo Could not open the folder containing this launcher.
-timeout /t 12 /nobreak >nul 2>&1
-exit /b 1
+
+:hold
+echo.
+echo Close this window with X.
+timeout /t -1 /nobreak >nul 2>&1
+exit /b %launcher_result%

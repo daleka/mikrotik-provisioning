@@ -41,6 +41,7 @@ ACTIVATION_SECONDS = 300
 POLL_SECONDS = 3
 LEASE_REFRESH_SECONDS = 15 * 60
 SEQUENCE_FILE = "router-sequence.sqlite3"
+DEFAULT_LOG_FILE = "mikrotik-provision.log"
 
 
 class ProvisionError(Exception):
@@ -53,6 +54,11 @@ class ImportFailed(ProvisionError):
 
 class RouterWaitTimeout(ProvisionError):
     pass
+
+
+class DesktopArgumentParser(argparse.ArgumentParser):
+    def error(self, message):
+        raise ProvisionError(message)
 
 
 class HostKeyMismatch(ProvisionError):
@@ -274,8 +280,8 @@ def request_advanced(channel):
         if "too many" in notice or "cancel" in notice:
             raise ProvisionError(f"RouterOS відхилив запит зміни режиму. {notice.strip()}")
         if ("power" in notice or "button" in notice) and re.search(r"activat|confirm", notice):
-            LOG.info("ВАША ДІЯ. Від’єднайте живлення роутера на 3 секунди, потім під’єднайте його знову. "
-                     "Зробіть це протягом 5 хвилин. Залиште кабель LAN підключеним.")
+            LOG.info("ВАША ДІЯ. Повністю вимкніть живлення роутера. Коли індикатор живлення згасне, зачекайте 3 секунди "
+                     "й увімкніть роутер знову. Зробіть це протягом 5 хвилин.")
             return
         if channel.exit_status_ready() and not (stdout or stderr):
             break
@@ -284,26 +290,44 @@ def request_advanced(channel):
 
 
 def reboot_to_advanced(client, address, password, key, mode, boot_wait, *, source_address=None):
+    before_uptime = uptime(client)
+    before_time = time.monotonic()
+
+    def restarted(candidate):
+        expected_uptime = before_uptime + time.monotonic() - before_time
+        return uptime(candidate) < expected_uptime - 3
+
     if mode == "advanced":
-        before_uptime = uptime(client)
-        before_time = time.monotonic()
         checked(client, ":execute { :delay 2s; /system/reboot; }", "перезавантаження")
-
-        def restarted(candidate):
-            expected_uptime = before_uptime + time.monotonic() - before_time
-            return uptime(candidate) < expected_uptime - 3
-
         return wait_for_router(
             address, password, key, boot_wait, "перезавантаження", restarted, source_address=source_address,
         )
 
     with client.get_transport().open_session(timeout=10) as channel:
         request_advanced(channel)
+        activation_deadline = time.monotonic() + ACTIVATION_SECONDS + POLL_SECONDS
+
+        def confirmed(candidate):
+            current_mode = query(candidate, MODE, "перевірка режиму")
+            if current_mode == "advanced":
+                return True
+            if restarted(candidate):
+                raise ProvisionError(
+                    f"Роутер перезавантажився, але залишився в режимі {current_mode}. "
+                    "Запустіть програму знову з паролем, який вона вже встановила. "
+                    "Після підказки вимкніть усі джерела живлення роутера."
+                )
+            if time.monotonic() >= activation_deadline:
+                raise ProvisionError(
+                    f"Минуло 5 хвилин. Після запиту роутер не перезавантажився, режим — {current_mode}. "
+                    "Запустіть програму знову з паролем, який вона вже встановила. "
+                    "Після підказки вимкніть усі джерела живлення роутера."
+                )
+            return False
+
         return wait_for_router(
             address, password, key, ACTIVATION_SECONDS + boot_wait,
-            "підтвердження та перезавантаження в режимі advanced",
-            lambda candidate: query(candidate, MODE, "перевірка режиму") == "advanced",
-            source_address=source_address,
+            "підтвердження та перезавантаження в режимі advanced", confirmed, source_address=source_address,
         )
 
 
@@ -718,7 +742,7 @@ def read_settings(path, *, allow_missing=False):
         if not config_name or any(character in config_name for character in "/\\:"):
             raise ProvisionError(f"У полі config укажіть лише ім’я файлу .rsc у папці програми. Файл налаштувань — {path}.")
         settings["config"] = path.parent / config_name
-    settings["log"] = path.parent / settings.get("log", "mikrotik-provision.log")
+    settings["log"] = path.parent / settings.get("log", DEFAULT_LOG_FILE)
     return settings
 
 
@@ -727,7 +751,8 @@ def parse_args(default_settings=None):
     settings_parser.add_argument(
         "--settings", type=Path, default=default_settings, help="файл JSON для запуску з одним запитом пароля"
     )
-    parser = argparse.ArgumentParser(
+    parser_class = DesktopArgumentParser if default_settings is not None else argparse.ArgumentParser
+    parser = parser_class(
         description="Первинне налаштування MikroTik RouterOS через SSH/SFTP.", parents=[settings_parser]
     )
     parser.add_argument("--host", default=FACTORY_HOST, help="початкова IP-адреса або DNS-ім’я")
@@ -742,7 +767,7 @@ def parse_args(default_settings=None):
     parser.add_argument("--script-wait", type=int, default=120, help="секунди очікування запуску скриптів")
     parser.add_argument("--boot-wait", type=int, default=240, help="секунди очікування на етапах перезавантаження")
     parser.add_argument("--startup-delay", type=int, default=10, help="затримка перед імпортом на роутері, секунди")
-    parser.add_argument("--log", type=Path, default=Path("mikrotik-provision.log"), help="локальний UTF-8 лог")
+    parser.add_argument("--log", type=Path, default=Path(DEFAULT_LOG_FILE), help="локальний UTF-8 лог")
     settings_path, _ = settings_parser.parse_known_args()
     if settings_path.settings is not None:
         is_default_settings = settings_path.settings == default_settings
@@ -782,15 +807,23 @@ def parse_args(default_settings=None):
     return args
 
 
+def append_log(path):
+    handler = logging.FileHandler(path, mode="a", encoding="utf-8")
+    handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s", datefmt="%Y-%m-%d %H:%M:%S"))
+    logging.getLogger().addHandler(handler)
+
+
 def main(default_settings=None):
+    """Return an exit code, or None when an elevated instance takes over."""
     logging.getLogger("paramiko").setLevel(logging.CRITICAL)
+    console = logging.StreamHandler()
+    console.setFormatter(logging.Formatter("%(message)s"))
+    logging.basicConfig(level=logging.INFO, handlers=[console])
+    log_open = False
     try:
         args = parse_args(default_settings)
-        console = logging.StreamHandler()
-        console.setFormatter(logging.Formatter("%(message)s"))
-        file_log = logging.FileHandler(args.log, encoding="utf-8")
-        file_log.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s", datefmt="%Y-%m-%d %H:%M:%S"))
-        logging.basicConfig(level=logging.INFO, handlers=[console, file_log])
+        append_log(args.log)
+        log_open = True
         if args.config is None:
             args.config = find_config_file(args.settings.absolute().parent)
         if not is_config_file(args.config):
@@ -805,7 +838,7 @@ def main(default_settings=None):
             if args.settings is not None and sys.platform == "win32" and args.host == FACTORY_HOST:
                 prepared = wait_for_lan(lambda: prepare_windows_lan(args, source, cleanup))
                 if prepared is None:
-                    return 0
+                    return None
                 peers, local_address, keep_network = prepared
             else:
                 peers, local_address, keep_network = import_peers(args, source), None, None
@@ -819,19 +852,43 @@ def main(default_settings=None):
             provision(args, source.encode("utf-8"), current_password, new_password,
                       peers=peers, source_address=local_address, keep_network=keep_network)
     except KeyboardInterrupt:
-        LOG.error("Виконання перервано.")
-        return 130
+        message = "Виконання перервано."
+        result = 130
     except (IdentityConfigError, IdentitySequenceError, LanSetupError, ProvisionError, ReleaseError,
             OSError, ValueError, EOFError, paramiko.SSHException) as exc:
-        LOG.error("Налаштування зупинено. %s", exc)
-        return 1
-    return 0
+        message = f"Налаштування зупинено. {exc}"
+        result = 1
+    except Exception as exc:
+        if default_settings is None:
+            raise
+        message = f"Налаштування зупинено через неочікувану помилку ({type(exc).__name__})."
+        result = 1
+    else:
+        return 0
+
+    if default_settings is not None and not log_open:
+        try:
+            append_log(default_settings.with_name(DEFAULT_LOG_FILE))
+        except OSError:
+            LOG.warning("Не вдалося записати журнал у папку програми.")
+    LOG.error("%s", message)
+    return result
+
+
+def hold_result_window():
+    logging.shutdown()
+    print("\nЩоб закрити вікно, натисніть ×.", flush=True)
+    while True:
+        try:
+            time.sleep(60)
+        except KeyboardInterrupt:
+            continue
 
 
 if __name__ == "__main__":
     standalone_launch = getattr(sys, "frozen", False) and len(sys.argv) == 1
     settings_file = Path(sys.executable).with_name("settings.json") if standalone_launch else None
     result = main(settings_file)
-    if standalone_launch and result != 130:
-        time.sleep(12)
+    if standalone_launch and result is not None:
+        hold_result_window()
     raise SystemExit(result)
