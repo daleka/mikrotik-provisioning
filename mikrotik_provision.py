@@ -3,6 +3,7 @@ import base64
 from getpass import getpass
 import hashlib
 import io
+import json
 import logging
 import os
 from pathlib import Path
@@ -68,8 +69,8 @@ def ros_string(value):
     for char in value:
         if char in '\\"$':
             escaped.append("\\" + char)
-        elif ord(char) < 32 or ord(char) == 127:
-            escaped.append(f"\\{ord(char):02X}")
+        elif not 32 <= ord(char) <= 126:
+            escaped.extend(f"\\{byte:02X}" for byte in char.encode("utf-8"))
         else:
             escaped.append(char)
     return '"' + "".join(escaped) + '"'
@@ -194,19 +195,17 @@ def reboot_to_advanced(client, address, password, key, mode, boot_wait):
         )
 
 
-def stage_config(client, config, token, startup_delay, scripts):
+def stage_config(client, config, token, startup_delay):
     header = f':delay {startup_delay}s\n:log info "provision-{token}-started"\n'
-    footer = []
-    for index, name in enumerate(scripts):
-        # Preserve evidence of startup runs if RouterOS later clears its runtime counters.
-        footer.append(
-            f':do {{ :local provisionId [/system/script/find where name={ros_string(name)}]; '
-            f':if ([:len $provisionId] = 1) do={{ '
-            f':if ([/system/script/get $provisionId run-count] > 0) do={{ '
-            f':log info "provision-{token}-script-{index}"; }}; }}; }}'
-        )
-    footer.append(f':log info "provision-{token}-ok"')
-    content = header.encode("ascii") + config + ("\n\n" + "\n".join(footer) + "\n").encode("utf-8")
+    # Record startup runs before RouterOS can clear the runtime counters.
+    footer = (
+        '\n\n:foreach provisionId in=[/system/script/find] do={ '
+        ':if ([/system/script/get $provisionId run-count] > 0) do={ '
+        f':log info ("provision-{token}-script-" . '
+        '[:convert [/system/script/get $provisionId name] from=raw to=hex]); }; }\n'
+        f':log info "provision-{token}-ok"\n'
+    )
+    content = header.encode("ascii") + config + footer.encode("ascii")
     with client.open_sftp() as sftp:
         sftp.get_channel().settimeout(30)
         directory = "flash/" if "flash" in sftp.listdir(".") else ""
@@ -265,13 +264,30 @@ def script_state(client, name, marker):
     raise ProvisionError(f"RouterOS не повернув дані. Етап — {action}.")
 
 
+def discover_scripts(client):
+    output = command(
+        client,
+        f':foreach provisionId in=[/system/script/find] do={{ :put ("{VALUE}" . '
+        '[:convert [/system/script/get $provisionId name] from=raw to=hex]); }',
+        "визначення назв скриптів",
+    )
+    names = [bytes.fromhex(line[len(VALUE):]).decode("utf-8") for line in output.splitlines() if line.startswith(VALUE)]
+    if len(names) != 2:
+        raise ProvisionError(
+            f"У System > Scripts знайдено {len(names)} скриптів. "
+            "Для автоматичного визначення потрібно рівно два. Інакше вкажіть дві назви в полі scripts у settings.json."
+        )
+    LOG.info("Скрипти визначено після імпорту. %s", ", ".join(names))
+    return names
+
+
 def verify_scripts(client, names, check, wait, token):
     previous = {}
     deadline = time.monotonic() + wait
     while True:
         states = {
-            name: script_state(client, name, f"provision-{token}-script-{index}")
-            for index, name in enumerate(names)
+            name: script_state(client, name, f"provision-{token}-script-{name.encode('utf-8').hex()}")
+            for name in names
         }
         pending = []
         for name, state in states.items():
@@ -328,7 +344,7 @@ def provision(args, config, current_password, new_password):
         if mode != "advanced":
             raise ProvisionError(f"Після перезавантаження отримано режим {mode}. Очікувався advanced.")
         LOG.info("[4/7] Підтверджено advanced. Передача .rsc та перевірка синтаксису")
-        config_path = stage_config(rebooted, config, token, args.startup_delay, args.scripts)
+        config_path = stage_config(rebooted, config, token, args.startup_delay)
         LOG.info("[5/7] Скидання з keep-users=yes і no-defaults=yes")
         reset = f"/system/reset-configuration keep-users=yes no-defaults=yes run-after-reset={ros_string(config_path)}"
         checked(rebooted, f":execute {{ :delay 2s; {reset}; }}", "відправлення команди скидання")
@@ -341,7 +357,8 @@ def provision(args, config, current_password, new_password):
         if query(router, MODE, "режим після скидання") != "advanced":
             raise ProvisionError("Після скидання режим advanced не підтверджено.")
         LOG.info("[7/7] Перевірка двох скриптів")
-        verify_scripts(router, args.scripts, args.script_check, args.script_wait, token)
+        names = args.scripts or discover_scripts(router)
+        verify_scripts(router, names, args.script_check, args.script_wait, token)
         try:
             with router.open_sftp() as sftp:
                 sftp.get_channel().settimeout(20)
@@ -355,30 +372,34 @@ def is_config_file(path):
     return path is not None and path.suffix.lower() == ".rsc" and path.is_file()
 
 
-def interactive_settings(args):
-    print("Первинне налаштування MikroTik")
-    print("Підключіть ПК напряму до LAN-порту роутера. Сценарій скине конфігурацію і застосує ваш файл.\n")
-    while args.config is None:
-        value = input("Шлях до .rsc [router.rsc] > ").strip().strip('"')
-        path = Path(value or "router.rsc")
-        if is_config_file(path):
-            args.config = path
-        else:
-            print("Укажіть шлях до наявного файлу .rsc.")
-    while args.scripts is None:
-        names = [input(f"Назва скрипта {number} у System > Scripts > ").strip() for number in (1, 2)]
-        if all(names) and names[0] != names[1]:
-            args.scripts = names
-        else:
-            print("Введіть дві різні непорожні назви.")
-    args.host = input(f"Початкова IP-адреса [{args.host}] > ").strip() or args.host
-    if args.after_host is None:
-        args.after_host = input("IP-адреса після імпорту [Enter, якщо та сама] > ").strip() or None
+def read_settings(path):
+    settings = json.loads(path.read_text(encoding="utf-8-sig"))
+    if not isinstance(settings, dict):
+        raise ProvisionError(f"Файл {path} має містити об’єкт JSON.")
+    fields = {
+        "config": (str,), "host": (str,), "port": (int,),
+        "after_host": (str, type(None)), "after_port": (int, type(None)),
+        "scripts": (list,), "log": (str,),
+    }
+    for name, value in settings.items():
+        if name not in fields:
+            raise ProvisionError(f"Невідомий параметр {name} у файлі {path}.")
+        if type(value) not in fields[name]:
+            raise ProvisionError(f"Некоректне значення параметра {name} у файлі {path}.")
+    config_name = settings.get("config", "router.rsc")
+    if not config_name or any(character in config_name for character in "/\\:"):
+        raise ProvisionError(f"У полі config укажіть лише ім’я файлу .rsc у папці програми. Файл налаштувань — {path}.")
+    settings["config"] = path.parent / config_name
+    settings["log"] = path.parent / settings.get("log", "mikrotik-provision.log")
+    return settings
 
 
 def parse_args():
-    parser = argparse.ArgumentParser(description="Первинне налаштування MikroTik RouterOS через SSH/SFTP.")
-    parser.add_argument("--interactive", action="store_true", help="запитати налаштування у вікні запуску")
+    settings_parser = argparse.ArgumentParser(add_help=False)
+    settings_parser.add_argument("--settings", type=Path, help="файл JSON для запуску з одним запитом пароля")
+    parser = argparse.ArgumentParser(
+        description="Первинне налаштування MikroTik RouterOS через SSH/SFTP.", parents=[settings_parser]
+    )
     parser.add_argument("--host", default="192.168.88.1", help="початкова IP-адреса або DNS-ім’я")
     parser.add_argument("--port", type=int, default=22, help="початковий порт SSH")
     parser.add_argument("--after-host", help="IP-адреса або DNS-ім’я після імпорту")
@@ -392,17 +413,27 @@ def parse_args():
     parser.add_argument("--boot-wait", type=int, default=240, help="секунди очікування після перезавантаження")
     parser.add_argument("--startup-delay", type=int, default=10, help="затримка перед імпортом на роутері, секунди")
     parser.add_argument("--log", type=Path, default=Path("mikrotik-provision.log"), help="локальний UTF-8 лог")
+    settings_path, _ = settings_parser.parse_known_args()
+    if settings_path.settings is not None:
+        parser.set_defaults(**read_settings(settings_path.settings))
     args = parser.parse_args()
-    if args.interactive:
-        interactive_settings(args)
-    elif args.config is None or args.scripts is None:
-        parser.error("укажіть --config і --scripts або скористайтеся --interactive")
+    if args.settings is None and (args.config is None or args.scripts is None):
+        parser.error("укажіть --config і --scripts або скористайтеся --settings")
     if not is_config_file(args.config):
-        parser.error("--config має вказувати на наявний файл .rsc")
+        if args.settings is not None:
+            raise ProvisionError(f"Файл конфігурації .rsc за шляхом {args.config} відсутній або має інший формат.")
+        parser.error(f"потрібен наявний файл .rsc. Вказаний шлях — {args.config}")
     if args.config.resolve() == args.log.resolve():
         parser.error("файл .rsc і журнал мають різні шляхи")
-    if len(set(args.scripts)) != 2 or not all(name.strip() for name in args.scripts):
-        parser.error("--scripts вимагає дві різні непорожні назви")
+    if args.settings is not None and args.settings.resolve() == args.log.resolve():
+        parser.error("файл налаштувань і журнал мають різні шляхи")
+    if args.scripts:
+        if len(args.scripts) != 2 or not all(isinstance(name, str) and name.strip() for name in args.scripts):
+            parser.error("параметр scripts вимагає дві непорожні назви")
+        if args.scripts[0] == args.scripts[1]:
+            parser.error("назви скриптів мають бути різними")
+    if not args.host.strip():
+        parser.error("потрібна початкова IP-адреса або DNS-ім’я")
     for port in (args.port, args.after_port):
         if port is not None and not 1 <= port <= 65535:
             parser.error("порт SSH має бути в межах 1–65535")
@@ -425,15 +456,13 @@ def main():
         source = args.config.read_bytes().decode("utf-8-sig")
         if not source.strip() or "\x00" in source:
             raise ProvisionError("Потрібен непорожній текстовий файл .rsc у UTF-8.")
-        current_password = os.environ.get("MIKROTIK_INITIAL_PASSWORD")
-        new_password = os.environ.get("MIKROTIK_NEW_PASSWORD")
-        if args.interactive and current_password is None:
+        if args.settings is not None:
             current_password = getpass("Заводський пароль [Enter, якщо порожній] > ")
-        if new_password is None:
             new_password = "admin"
-            if args.interactive:
-                new_password = getpass("Новий пароль [admin] > ") or new_password
-        provision(args, source.encode("utf-8"), current_password or "", new_password)
+        else:
+            current_password = os.environ.get("MIKROTIK_INITIAL_PASSWORD", "")
+            new_password = os.environ.get("MIKROTIK_NEW_PASSWORD", "admin")
+        provision(args, source.encode("utf-8"), current_password, new_password)
     except KeyboardInterrupt:
         LOG.error("Виконання перервано.")
         return 130

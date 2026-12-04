@@ -27,11 +27,11 @@ if not exist "%launcher_python%" goto :venv_error
 if not errorlevel 1 goto :run
 
 echo Installing Python dependencies...
-"%launcher_python%" -m pip --disable-pip-version-check install -r requirements.txt
+"%launcher_python%" -m pip --disable-pip-version-check --no-input install -r requirements.txt
 if errorlevel 1 goto :dependency_error
 
 :run
-"%launcher_python%" mikrotik_provision.py --interactive
+"%launcher_python%" mikrotik_provision.py --settings settings.json
 set "launcher_result=%errorlevel%"
 goto :finish
 
@@ -49,10 +49,10 @@ echo Could not install dependencies. Check the error above and your Internet acc
 :finish
 popd
 echo.
-pause
+timeout /t 12 /nobreak >nul 2>&1
 exit /b %launcher_result%
 
 :folder_error
 echo Could not open the folder containing this launcher.
-pause
+timeout /t 12 /nobreak >nul 2>&1
 exit /b 1
