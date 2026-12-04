@@ -39,8 +39,8 @@ set "launcher_result=%errorlevel%"
 goto :finish
 
 :python_missing
-echo This source archive requires Python 3. Download Start-MikroTik.exe for Windows x64:
-echo https://github.com/daleka/mikrotik-provisioning/releases/latest
+echo Download and extract the Windows x64 program archive:
+echo https://github.com/daleka/mikrotik-provisioning/releases/download/v1.1.0/MikroTik-Provisioning-v1.1.0-Windows-x64.zip
 goto :finish
 
 :venv_error

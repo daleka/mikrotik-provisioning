@@ -2,7 +2,7 @@
 
 `mikrotik_provision.py` налаштовує один роутер із RouterOS 7.17 або новішою через SSH і SFTP. Скрипт змінює пароль `admin`, перевіряє режим `advanced` після перезавантаження, скидає конфігурацію зі збереженням користувачів, застосовує файл `.rsc` і перевіряє запуск двох скриптів. Прогрес записується у консоль і локальний журнал.
 
-[Завантажте `Start-MikroTik.exe` для Windows x64](https://github.com/daleka/mikrotik-provisioning/releases/download/v1.1.0/Start-MikroTik.exe). Програма запускається подвійним кліком без встановлення Python.
+[Завантажте ZIP для Windows x64](https://github.com/daleka/mikrotik-provisioning/releases/download/v1.1.0/MikroTik-Provisioning-v1.1.0-Windows-x64.zip). Програма, налаштування й інструкція лежать в одній папці `MikroTik-Provisioning`. Python уже вбудований.
 
 ## Підготовка
 
@@ -11,9 +11,9 @@
 
 ## Запуск подвійним кліком
 
-1. Покладіть `router.rsc` у ту саму папку, де лежить `Start-MikroTik.exe`.
-2. Двічі клацніть `Start-MikroTik.exe`.
-3. Введіть заводський пароль з етикетки або натисніть Enter, якщо заводський пароль порожній. Програма запитує його один раз.
+1. Повністю розпакуйте ZIP та відкрийте папку `MikroTik-Provisioning`.
+2. Покладіть свій `router.rsc` поруч із `01-Start-MikroTik.exe`.
+3. Двічі клацніть `01-Start-MikroTik.exe` та введіть заводський пароль з етикетки. Для порожнього пароля натисніть Enter.
 
 Програма використовує типові параметри або читає `settings.json`, якщо він лежить поруч. Вона встановлює `admin` / `admin`. Для `home → advanced` підтвердьте зміну на роутері, коли програма покаже відповідну вказівку.
 
@@ -32,8 +32,6 @@
 | `log` | `mikrotik-provision.log` поруч із `settings.json`. |
 
 ## Запуск із вихідних файлів
-
-Також доступний [готовий ZIP із вбудованим Python](https://github.com/daleka/mikrotik-provisioning/releases/download/v1.0.0/MikroTik-Provisioning-Windows-x64.zip). Розпакуйте його повністю та клацніть `Start-MikroTik.cmd` у розпакованій папці.
 
 Для вихідних файлів із GitHub установіть Python 3. Під час першого запуску через `Start-MikroTik.cmd` бібліотеки встановлюються автоматично. Перед запуском із PowerShell встановіть їх вручну.
 
