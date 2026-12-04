@@ -11,12 +11,14 @@ from pathlib import Path
 import re
 import socket
 import sys
+from tempfile import TemporaryDirectory
 import time
 import uuid
 
 import paramiko
 
 from routeros_config import static_ipv4_addresses
+from routeros_release import ReleaseError, download_packages, stable_release, version_key
 from windows_lan import FACTORY_HOST, LanSetupError, find_adapter, is_elevated, relaunch_elevated, temporary_address
 
 
@@ -241,6 +243,95 @@ def reboot_to_advanced(client, address, password, key, mode, boot_wait, *, sourc
         )
 
 
+def installed_package_names(client, version):
+    marker = "MIKROTIK_PACKAGE="
+    output = command(
+        client,
+        f':foreach package in=[/system/package/find where version={ros_string(version)}] do={{ '
+        f':put ("{marker}" . [/system/package/get $package name]); }}',
+        "перевірка встановлених пакетів RouterOS",
+    )
+    names = tuple(line.removeprefix(marker) for line in output.splitlines() if line.startswith(marker))
+    if "routeros" not in names:
+        raise ProvisionError(f"RouterOS не повернув список пакетів встановленої версії {version}.")
+    return names
+
+
+def upload_upgrade_and_reboot(client, packages):
+    prefix = f"update-{uuid.uuid4().hex[:12]}"
+    with client.open_sftp() as sftp:
+        sftp.get_channel().settimeout(40)
+        pending = [name for name in sftp.listdir(".") if name.lower().endswith(".npk")]
+        if pending:
+            raise ProvisionError(f"У Files вже є пакети для перезавантаження ({', '.join(pending)}). Перевірте їх перед оновленням.")
+        owned = set()
+        try:
+            staged = []
+            for package in packages:
+                partial = f"{prefix}-{package.name}.part"
+                owned.add(partial)
+                size = sftp.put(str(package), partial, confirm=True).st_size
+                LOG.info("Пакет %s передано через SFTP (%d байтів).", package.name, size)
+                staged.append((partial, package.name))
+            for partial, name in staged:
+                sftp.rename(partial, name)
+                owned.remove(partial)
+                owned.add(name)
+            checked(client, ":execute { :delay 2s; /system/reboot; }", "перезавантаження для оновлення RouterOS")
+        except (KeyboardInterrupt, ProvisionError, OSError, EOFError, paramiko.SSHException):
+            for name in owned:
+                try:
+                    sftp.remove(name)
+                except FileNotFoundError:
+                    pass
+                except (OSError, EOFError, paramiko.SSHException):
+                    LOG.warning("Перевірте тимчасовий пакет %s у Files.", name)
+            raise
+
+
+def update_routeros(client, address, password, key, current, boot_wait, *, source_address=None):
+    target = stable_release()
+    LOG.info("RouterOS · встановлена версія %s · поточна Stable %s.", current, target)
+    if version_key(current) >= version_key(target):
+        LOG.info("Встановлена версія вже актуальна для каналу Stable.")
+        return client
+
+    architecture = query(client, "[/system/resource/get architecture-name]", "архітектура RouterOS")
+    names = installed_package_names(client, current.split()[0])
+    LOG.info("Завантаження RouterOS %s для %s. Пакети — %s.", target, architecture, ", ".join(names))
+    with TemporaryDirectory(prefix="mikrotik-update-") as folder:
+        packages = download_packages(target, architecture, names, Path(folder))
+        before_uptime = uptime(client)
+        before_time = time.monotonic()
+        upload_upgrade_and_reboot(client, packages)
+
+    LOG.info("Оновлення RouterOS %s. Дочекайтеся перезавантаження, залиште живлення та кабель підключеними.", target)
+
+    def upgraded(candidate):
+        version = query(candidate, "[/system/resource/get version]", "версія RouterOS після оновлення")
+        if version_key(version) == version_key(target):
+            return True
+        if uptime(candidate) < before_uptime + time.monotonic() - before_time - 3:
+            raise ProvisionError(
+                f"Після перезавантаження RouterOS має версію {version}. Очікувалась {target}. Перегляньте Log у WinBox."
+            )
+        return False
+
+    updated, _ = wait_for_router(
+        address, password, key, boot_wait, "оновлення RouterOS", upgraded, source_address=source_address,
+    )
+    try:
+        confirmed = installed_package_names(updated, target)
+        missing = [name for name in names if name not in confirmed]
+        if missing:
+            raise ProvisionError(f"Після оновлення RouterOS бракує пакетів {', '.join(missing)}.")
+    except BaseException:
+        updated.close()
+        raise
+    LOG.info("Перевірено RouterOS %s і пакети після оновлення.", target)
+    return updated
+
+
 def stage_config(client, config, token, startup_delay):
     header = f':delay {startup_delay}s\n:log info "provision-{token}-started"\n'
     # Record startup runs before RouterOS can clear the runtime counters.
@@ -413,7 +504,7 @@ def provision(args, config, current_password, new_password, *, peers=None, sourc
         raise ProvisionError("MIKROTIK_NEW_PASSWORD має містити новий пароль.")
     token = uuid.uuid4().hex[:12]
     LOG.info("Запуск %s · %s:%s → %s · %s", token, *initial, post_import, args.config)
-    LOG.info("[1/7] Підключення до роутера. Якщо його щойно ввімкнули, програма дочекається запуску.")
+    LOG.info("[1/8] Підключення до роутера. Якщо його щойно ввімкнули, програма дочекається запуску.")
     auth_hint = "Початковий вхід відхилено. Перевірте MIKROTIK_INITIAL_PASSWORD."
     if args.settings is not None:
         auth_hint = "Роутер відхилив пароль. Звірте його з коробкою або етикеткою та запустіть програму знову."
@@ -428,18 +519,23 @@ def provision(args, config, current_password, new_password, *, peers=None, sourc
         match = re.match(r"(\d+)\.(\d+)", version)
         if not match or tuple(map(int, match.groups())) < (7, 17):
             raise ProvisionError("Потрібен RouterOS 7.17 або новіший.")
-        mode = query(client, MODE, "поточний режим")
-        if mode not in {"home", "basic", "advanced", "rose"}:
-            raise ProvisionError(f"Не розпізнано режим RouterOS. {mode}")
-        LOG.info("[2/7] Зміна пароля admin та перевірка нового входу")
+        LOG.info("[2/8] Зміна пароля admin та перевірка нового входу")
         if current_password != new_password:
             checked(client, f"/user/set admin password={ros_string(new_password)}", "зміна пароля admin")
     try:
         client, _ = connect(initial, new_password, fingerprint, source_address=source_address)
     except paramiko.AuthenticationException as exc:
         raise ProvisionError("Вхід із новим паролем відхилено.") from exc
-    with client:
-        LOG.info("[3/7] Поточний режим %s. Підготовка перезавантаження", mode)
+    with ExitStack() as sessions:
+        sessions.enter_context(client)
+        LOG.info("[3/8] Перевірка оновлення RouterOS Stable")
+        updated = update_routeros(client, initial, new_password, fingerprint, version, args.boot_wait, source_address=source_address)
+        if updated is not client:
+            client = sessions.enter_context(updated)
+        mode = query(client, MODE, "поточний режим")
+        if mode not in {"home", "basic", "advanced", "rose"}:
+            raise ProvisionError(f"Не розпізнано режим RouterOS. {mode}")
+        LOG.info("[4/8] Поточний режим %s. Підготовка перезавантаження", mode)
         rebooted, _ = reboot_to_advanced(
             client, initial, new_password, fingerprint, mode, args.boot_wait, source_address=source_address,
         )
@@ -447,12 +543,12 @@ def provision(args, config, current_password, new_password, *, peers=None, sourc
         mode = query(rebooted, MODE, "режим після перезавантаження")
         if mode != "advanced":
             raise ProvisionError(f"Після перезавантаження отримано режим {mode}. Очікувався advanced.")
-        LOG.info("[4/7] Підтверджено advanced. Передача .rsc та перевірка синтаксису")
+        LOG.info("[5/8] Підтверджено advanced. Передача .rsc та перевірка синтаксису")
         config_path = stage_config(rebooted, config, token, args.startup_delay)
-        LOG.info("[5/7] Скидання з keep-users=yes і no-defaults=yes")
+        LOG.info("[6/8] Скидання з keep-users=yes і no-defaults=yes")
         reset = f"/system/reset-configuration keep-users=yes no-defaults=yes run-after-reset={ros_string(config_path)}"
         checked(rebooted, f":execute {{ :delay 2s; {reset}; }}", "відправлення команди скидання")
-    LOG.info("[6/7] Очікування імпорту .rsc після завантаження за адресами %s", post_import)
+    LOG.info("[7/8] Очікування імпорту .rsc після завантаження за адресами %s", post_import)
     try:
         router, _ = wait_for_peers(
             peers, new_password, args.after_host_key, args.boot_wait,
@@ -468,7 +564,7 @@ def provision(args, config, current_password, new_password, *, peers=None, sourc
         LOG.info("Імпорт .rsc підтверджено за міткою provision-%s-ok.", token)
         if query(router, MODE, "режим після скидання") != "advanced":
             raise ProvisionError("Після скидання режим advanced не підтверджено.")
-        LOG.info("[7/7] Перевірка двох скриптів")
+        LOG.info("[8/8] Перевірка двох скриптів")
         names = args.scripts or discover_scripts(router)
         verify_scripts(router, names, args.script_check, args.script_wait, token)
         try:
@@ -631,7 +727,7 @@ def main(default_settings=None):
     except KeyboardInterrupt:
         LOG.error("Виконання перервано.")
         return 130
-    except (LanSetupError, ProvisionError, OSError, ValueError, EOFError, paramiko.SSHException) as exc:
+    except (LanSetupError, ProvisionError, ReleaseError, OSError, ValueError, EOFError, paramiko.SSHException) as exc:
         LOG.error("Налаштування зупинено. %s", exc)
         return 1
     return 0
