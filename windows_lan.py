@@ -23,7 +23,9 @@ class LanSetupError(Exception):
 
 
 class LanNotReady(LanSetupError):
-    pass
+    def __init__(self, message, *, needs_action=False):
+        super().__init__(message)
+        self.needs_action = needs_action
 
 
 @dataclass(frozen=True)
@@ -95,7 +97,7 @@ ConvertTo-Json -InputObject $adapters -Depth 4 -Compress
     except ValueError as exc:
         raise LanSetupError("Windows не повернула список мережевих адаптерів Ethernet.") from exc
     if not adapters:
-        raise LanNotReady("Очікування Ethernet. Під’єднайте кабель до LAN-порту ввімкненого MikroTik.")
+        raise LanNotReady("Очікування Ethernet. Під’єднайте кабель до LAN-порту ввімкненого MikroTik.", needs_action=True)
     factory = IPv4Address(FACTORY_HOST)
     addresses = [address for adapter in adapters for address in adapter["addresses"]]
     if any(address["IPAddress"] == FACTORY_HOST for address in addresses):
@@ -107,7 +109,10 @@ ConvertTo-Json -InputObject $adapters -Depth 4 -Compress
     candidates = known or adapters
     if len(candidates) != 1:
         names = ", ".join(adapter["name"] for adapter in candidates)
-        raise LanNotReady(f"Підключено кілька Ethernet-адаптерів ({names}). Залиште підключеним лише кабель до MikroTik.")
+        raise LanNotReady(
+            f"Підключено кілька Ethernet-адаптерів ({names}). Залиште підключеним лише кабель до MikroTik.",
+            needs_action=True,
+        )
     adapter, = candidates
     local_addresses = tuple(
         IPv4Interface(f'{address["IPAddress"]}/{address["PrefixLength"]}')

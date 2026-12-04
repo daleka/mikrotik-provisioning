@@ -174,6 +174,23 @@ def uptime(client):
     return int(query(client, UPTIME, "час роботи RouterOS"))
 
 
+def signal_operator():
+    if sys.platform != "win32":
+        return
+    try:
+        import winsound
+
+        winsound.Beep(880, 180)
+    except (ImportError, OSError, RuntimeError):
+        # Keep prompts usable if audio is unavailable.
+        pass
+
+
+def read_operator_input(prompt):
+    signal_operator()
+    return input(prompt)
+
+
 def wait_for_lan(prepare):
     reported = set()
     while True:
@@ -184,6 +201,8 @@ def wait_for_lan(prepare):
             if message not in reported:
                 LOG.info("%s Зупинити пошук можна через Ctrl+C.", message)
                 reported.add(message)
+                if exc.needs_action:
+                    signal_operator()
             time.sleep(POLL_SECONDS)
 
 
@@ -217,6 +236,7 @@ def prepare_windows_lan(args, source, cleanup):
         return peers, None, None
     if not is_elevated():
         LOG.info("Підтвердьте запит Windows, щоб додати тимчасову IP-адресу для MikroTik.")
+        signal_operator()
         relaunch_elevated()
         return None
     reserved = tuple(host for (host, _), _ in peers)
@@ -270,6 +290,7 @@ def wait_for_peers(peers, password, key, seconds, action, ready, *, previous_key
                     if not reported_completed:
                         LOG.info("%s. Очікуємо наступний.", status)
                         reported_completed = True
+                        signal_operator()
                 else:
                     if exc.actual != previous_key and not multiple:
                         raise
@@ -321,6 +342,7 @@ def request_advanced(channel):
         if ("power" in notice or "button" in notice) and re.search(r"activat|confirm", notice):
             LOG.info("ВАША ДІЯ. Повністю вимкніть живлення роутера. Коли індикатор живлення згасне, зачекайте 3 секунди "
                      "й увімкніть роутер знову. Зробіть це протягом 5 хвилин.")
+            signal_operator()
             return
         if channel.exit_status_ready() and not (stdout or stderr):
             break
@@ -622,7 +644,7 @@ def provision(args, config, current_password, new_password, *, peers=None, sourc
     interactive_password = current_password is None
     if interactive_password:
         print("Заводський пароль указано на роутері або коробці. Для порожнього пароля натисніть Enter.", flush=True)
-        current_password = input(FACTORY_PASSWORD_PROMPT)
+        current_password = read_operator_input(FACTORY_PASSWORD_PROMPT)
     LOG.info("[1/8] Чекаємо на підключення до MikroTik (%s:%s).", *initial)
     auth_hint = "Роутер відхилив пароль." if interactive_password else (
         "Початковий вхід відхилено. Перевірте MIKROTIK_INITIAL_PASSWORD."
@@ -638,7 +660,7 @@ def provision(args, config, current_password, new_password, *, peers=None, sourc
             if not interactive_password:
                 raise
             LOG.warning("Роутер відхилив пароль. Звірте його з етикеткою та введіть ще раз.")
-            current_password = input(FACTORY_PASSWORD_PROMPT)
+            current_password = read_operator_input(FACTORY_PASSWORD_PROMPT)
         else:
             break
     router_id = None
@@ -842,7 +864,7 @@ def append_log(path):
 def read_first_router_name():
     print("Введіть назву першого роутера з числом у кінці, наприклад S-10945.", flush=True)
     while True:
-        name = input(FIRST_NAME_PROMPT).strip()
+        name = read_operator_input(FIRST_NAME_PROMPT).strip()
         try:
             return SeriesName.parse(name)
         except IdentitySequenceError as exc:
@@ -851,7 +873,7 @@ def read_first_router_name():
 
 def wait_for_next_router():
     try:
-        while input(NEXT_ROUTER_PROMPT):
+        while read_operator_input(NEXT_ROUTER_PROMPT):
             pass
     except EOFError:
         return False
@@ -881,6 +903,7 @@ def main(default_settings=None):
         interactive = args.settings is not None
         if interactive:
             print("Під’єднайте ПК до LAN-порту MikroTik і ввімкніть роутер.", flush=True)
+            signal_operator()
         current_password = None if interactive else os.environ.get("MIKROTIK_INITIAL_PASSWORD", "")
         new_password = "admin" if interactive else os.environ.get("MIKROTIK_NEW_PASSWORD", "admin")
         completed_key = None
@@ -930,6 +953,7 @@ def main(default_settings=None):
 def hold_result_window():
     logging.shutdown()
     print("\nЩоб закрити вікно, натисніть ×.", flush=True)
+    signal_operator()
     while True:
         try:
             time.sleep(60)
