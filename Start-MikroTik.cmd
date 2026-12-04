@@ -40,7 +40,7 @@ goto :finish
 
 :python_missing
 echo Download and extract the Windows x64 program archive:
-echo https://github.com/daleka/mikrotik-provisioning/releases/download/v1.1.0/MikroTik-Provisioning-v1.1.0-Windows-x64.zip
+echo https://github.com/daleka/mikrotik-provisioning/releases/download/v1.2.0/MikroTik-Provisioning-v1.2.0-Windows-x64.zip
 goto :finish
 
 :venv_error

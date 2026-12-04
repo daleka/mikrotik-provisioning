@@ -124,24 +124,25 @@ def uptime(client):
     return int(query(client, UPTIME, "час роботи RouterOS"))
 
 
-def wait_for_router(address, password, key, seconds, ready, action, previous_key=None):
+def wait_for_router(address, password, key, seconds, action, ready=None, *, previous_key=None, auth_hint=None):
     deadline = time.monotonic() + seconds
     next_log = 0
     while time.monotonic() < deadline:
         candidate = None
         try:
             candidate, fingerprint = connect(address, password, key)
-            if ready(candidate):
+            if ready is None or ready(candidate):
                 result, candidate = candidate, None
                 LOG.info("SSH %s:%s готовий (%s). %s", *address, fingerprint, action)
-                return result
+                return result, fingerprint
             status = "SSH доступний, очікуємо завершення етапу"
         except HostKeyMismatch as exc:
             if exc.actual != previous_key:
                 raise
             status = "SSH ще показує ключ до скидання"
         except paramiko.AuthenticationException as exc:
-            raise ProvisionError(f"RouterOS відхилив новий пароль на {address[0]}:{address[1]}.") from exc
+            message = auth_hint or f"RouterOS відхилив новий пароль на {address[0]}:{address[1]}."
+            raise ProvisionError(message) from exc
         except (OSError, EOFError, paramiko.SSHException) as exc:
             status = f"SSH поки недоступний ({type(exc).__name__})"
         finally:
@@ -166,8 +167,8 @@ def request_advanced(channel):
         if "too many" in notice or "cancel" in notice:
             raise ProvisionError(f"RouterOS відхилив запит зміни режиму. {notice.strip()}")
         if ("power" in notice or "button" in notice) and re.search(r"activat|confirm", notice):
-            LOG.info("RouterOS очікує фізичне підтвердження протягом 5 хвилин.")
-            LOG.info("Натисніть кнопку Mode/Reset за інструкцією моделі або вимкніть і ввімкніть живлення.")
+            LOG.info("ВАША ДІЯ. Протягом 5 хвилин вимкніть живлення роутера й увімкніть його знову.")
+            LOG.info("Залиште кабель LAN підключеним. Програма продовжить після запуску роутера.")
             return
         if channel.exit_status_ready() and not (stdout or stderr):
             break
@@ -185,14 +186,14 @@ def reboot_to_advanced(client, address, password, key, mode, boot_wait):
             expected_uptime = before_uptime + time.monotonic() - before_time
             return uptime(candidate) < expected_uptime - 3
 
-        return wait_for_router(address, password, key, boot_wait, restarted, "перезавантаження")
+        return wait_for_router(address, password, key, boot_wait, "перезавантаження", restarted)
 
     with client.get_transport().open_session(timeout=10) as channel:
         request_advanced(channel)
         return wait_for_router(
             address, password, key, ACTIVATION_SECONDS + boot_wait,
-            lambda candidate: query(candidate, MODE, "перевірка режиму") == "advanced",
             "підтвердження та перезавантаження в режимі advanced",
+            lambda candidate: query(candidate, MODE, "перевірка режиму") == "advanced",
         )
 
 
@@ -315,11 +316,13 @@ def provision(args, config, current_password, new_password):
         raise ProvisionError("MIKROTIK_NEW_PASSWORD має містити новий пароль.")
     token = uuid.uuid4().hex[:12]
     LOG.info("Запуск %s · %s:%s → %s:%s · %s", token, *initial, *final, args.config)
-    LOG.info("[1/7] Підключення до RouterOS")
-    try:
-        client, fingerprint = connect(initial, current_password, args.initial_host_key)
-    except paramiko.AuthenticationException as exc:
-        raise ProvisionError("Початковий вхід відхилено. Перевірте MIKROTIK_INITIAL_PASSWORD.") from exc
+    LOG.info("[1/7] Підключення до роутера. Якщо його щойно ввімкнули, програма дочекається запуску.")
+    auth_hint = "Початковий вхід відхилено. Перевірте MIKROTIK_INITIAL_PASSWORD."
+    if args.settings is not None:
+        auth_hint = "Роутер відхилив пароль. Звірте його з коробкою або етикеткою та запустіть програму знову."
+    client, fingerprint = wait_for_router(
+        initial, current_password, args.initial_host_key, args.boot_wait, "початкове підключення", auth_hint=auth_hint,
+    )
     with client:
         version = query(client, "[/system/resource/get version]", "версія RouterOS")
         board = query(client, "[/system/resource/get board-name]", "модель MikroTik")
@@ -339,7 +342,7 @@ def provision(args, config, current_password, new_password):
         raise ProvisionError("Вхід із новим паролем відхилено.") from exc
     with client:
         LOG.info("[3/7] Поточний режим %s. Підготовка перезавантаження", mode)
-        rebooted = reboot_to_advanced(client, initial, new_password, fingerprint, mode, args.boot_wait)
+        rebooted, _ = reboot_to_advanced(client, initial, new_password, fingerprint, mode, args.boot_wait)
     with rebooted:
         mode = query(rebooted, MODE, "режим після перезавантаження")
         if mode != "advanced":
@@ -350,11 +353,12 @@ def provision(args, config, current_password, new_password):
         reset = f"/system/reset-configuration keep-users=yes no-defaults=yes run-after-reset={ros_string(config_path)}"
         checked(rebooted, f":execute {{ :delay 2s; {reset}; }}", "відправлення команди скидання")
     LOG.info("[6/7] Очікування імпорту .rsc після завантаження")
-    with wait_for_router(
+    router, _ = wait_for_router(
         final, new_password, args.after_host_key, args.boot_wait,
-        lambda candidate: import_ready(candidate, token), "імпорт після скидання",
+        "імпорт після скидання", lambda candidate: import_ready(candidate, token),
         previous_key=fingerprint,
-    ) as router:
+    )
+    with router:
         if query(router, MODE, "режим після скидання") != "advanced":
             raise ProvisionError("Після скидання режим advanced не підтверджено.")
         LOG.info("[7/7] Перевірка двох скриптів")
@@ -366,7 +370,7 @@ def provision(args, config, current_password, new_password):
                 sftp.remove(config_path)
         except (OSError, EOFError, paramiko.SSHException) as exc:
             LOG.warning("Тимчасовий файл потребує очищення в RouterOS. %s (%s)", config_path, type(exc).__name__)
-    LOG.info("Налаштування завершено. Маркер імпорту provision-%s-ok", token)
+    LOG.info("Готово. Роутер налаштовано. Підтверджено запуск обох скриптів.")
 
 
 def is_config_file(path):
@@ -460,12 +464,16 @@ def main(default_settings=None):
             handlers=[logging.StreamHandler(), logging.FileHandler(args.log, encoding="utf-8")],
         )
         if not is_config_file(args.config):
-            raise ProvisionError(f"Покладіть файл конфігурації .rsc у папку програми. Очікуваний файл — {args.config}.")
+            raise ProvisionError(f"Потрібен файл {args.config}. Попросіть того, хто підготував пакет, додати цей файл.")
         source = args.config.read_bytes().decode("utf-8-sig")
         if not source.strip() or "\x00" in source:
             raise ProvisionError("Потрібен непорожній текстовий файл .rsc у UTF-8.")
         if args.settings is not None:
-            current_password = getpass("Заводський пароль [Enter, якщо порожній] > ")
+            print("\nНалаштування роутера MikroTik\n")
+            print("1. Під'єднайте ПК кабелем до LAN-порту роутера та ввімкніть живлення.")
+            print("2. Знайдіть заводський пароль на коробці або на етикетці роутера.")
+            print("   Введення приховане. Якщо заводський пароль порожній, натисніть Enter.\n", flush=True)
+            current_password = getpass("Заводський пароль > ")
             new_password = "admin"
         else:
             current_password = os.environ.get("MIKROTIK_INITIAL_PASSWORD", "")
@@ -475,7 +483,7 @@ def main(default_settings=None):
         LOG.error("Виконання перервано.")
         return 130
     except (ProvisionError, OSError, ValueError, EOFError, paramiko.SSHException) as exc:
-        LOG.error("%s", exc)
+        LOG.error("Налаштування зупинено. %s", exc)
         return 1
     return 0
 
