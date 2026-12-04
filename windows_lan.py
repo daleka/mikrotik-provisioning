@@ -136,6 +136,7 @@ if ($ip.Dhcp -ne 'Disabled') {{
 }}
 $used = @(Get-NetIPAddress -AddressFamily IPv4 -PolicyStore ActiveStore)
 $lifetime = New-TimeSpan -Hours 1
+$renewThreshold = New-TimeSpan -Minutes 45
 $existing = @()
 $created = $false
 if ({renew_flag}) {{
@@ -147,7 +148,9 @@ if ({renew_flag}) {{
                 -or -not $entry.SkipAsSource -or $entry.ValidLifetime -gt $lifetime) {{
             throw 'Windows уже використовує тимчасову IP-адресу з іншими параметрами.'
         }}
-        Set-NetIPAddress -InputObject $entry -PreferredLifetime $lifetime -ValidLifetime $lifetime -Confirm:$false
+        if ($entry.ValidLifetime -le $renewThreshold -or $entry.PreferredLifetime -le $renewThreshold) {{
+            Set-NetIPAddress -InputObject $entry -PreferredLifetime $lifetime -ValidLifetime $lifetime -Confirm:$false
+        }}
     }}
 }} else {{
     $address = @({address_list}) |

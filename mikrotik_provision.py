@@ -39,6 +39,7 @@ VALUE = "MIKROTIK_VALUE="
 ACK = "MIKROTIK_ACCEPTED"
 ACTIVATION_SECONDS = 300
 POLL_SECONDS = 3
+NETWORK_RETRY_SECONDS = 15
 LEASE_REFRESH_SECONDS = 15 * 60
 SEQUENCE_FILE = "router-sequence.sqlite3"
 DEFAULT_LOG_FILE = "mikrotik-provision.log"
@@ -136,6 +137,8 @@ def command(client, source, action, timeout=20):
                 del output[:-16384]
                 continue
             if channel.exit_status_ready():
+                if not output and channel.recv_exit_status() == -1:
+                    raise EOFError("З’єднання SSH перервалося.")
                 break
             time.sleep(0.05)
         else:
@@ -177,25 +180,24 @@ def wait_for_lan(prepare):
 
 
 def keep_temporary_address(adapter, address):
-    next_refresh = time.monotonic() + LEASE_REFRESH_SECONDS
-    ready = True
+    last_refresh = time.monotonic()
+    address_error = None
 
-    def keep_alive():
-        nonlocal next_refresh, ready
-        now = time.monotonic()
-        if now < next_refresh:
-            return ready
+    def keep_alive(source_address, reconnecting=False):
+        nonlocal last_refresh, address_error
+        if source_address != address:
+            return None
+        interval = NETWORK_RETRY_SECONDS if reconnecting or address_error is not None else LEASE_REFRESH_SECONDS
+        if time.monotonic() - last_refresh < interval:
+            return address_error
         try:
             refresh_temporary_address(adapter, address)
         except LanSetupError as exc:
-            if ready:
-                LOG.info("Чекаємо відновлення мережі Windows. %s", exc)
-            next_refresh = now + 15
-            ready = False
+            address_error = str(exc)
         else:
-            next_refresh = now + LEASE_REFRESH_SECONDS
-            ready = True
-        return ready
+            address_error = None
+        last_refresh = time.monotonic()
+        return address_error
 
     return keep_alive
 
@@ -215,28 +217,37 @@ def prepare_windows_lan(args, source, cleanup):
 
 
 def wait_for_router(address, password, key, seconds, action, ready=None, *, previous_key=None, auth_hint=None,
-                    source_address=None, keep_network=None):
+                    source_address=None, keep_network=None, report_reconnect=False):
     return wait_for_peers(
         ((address, source_address),), password, key, seconds, action, ready,
-        previous_key=previous_key, auth_hint=auth_hint, keep_network=keep_network,
+        previous_key=previous_key, auth_hint=auth_hint, keep_network=keep_network, report_reconnect=report_reconnect,
     )
 
 
 def wait_for_peers(peers, password, key, seconds, action, ready, *, previous_key=None, auth_hint=None,
-                   keep_network=None):
+                   keep_network=None, report_reconnect=False):
     deadline = float("inf") if seconds is None else time.monotonic() + seconds
     last_status = {}
+    disconnected = set()
+    reported_outage = False
+    reported_return = False
     multiple = len(peers) > 1
     while time.monotonic() < deadline:
-        if keep_network is not None and not keep_network():
-            time.sleep(POLL_SECONDS)
-            continue
         for address, source_address in peers:
             if time.monotonic() >= deadline:
                 break
+            network_error = keep_network(source_address, address in disconnected) if keep_network is not None else None
+            if network_error is not None:
+                last_status[address] = f"Windows очікує відновлення тимчасової IPv4-адреси. {network_error}"
+                disconnected.add(address)
+                continue
             candidate = None
             try:
                 candidate, fingerprint = connect(address, password, key, source_address=source_address)
+                disconnected.discard(address)
+                if reported_outage and not reported_return:
+                    LOG.info("Роутер знову відповідає через SSH.")
+                    reported_return = True
                 if ready is None or ready(candidate):
                     result, candidate = candidate, None
                     return result, fingerprint
@@ -250,7 +261,10 @@ def wait_for_peers(peers, password, key, seconds, action, ready, *, previous_key
                 if not multiple:
                     raise ProvisionError(status) from exc
             except (OSError, EOFError, paramiko.SSHException) as exc:
-                status = f"SSH поки недоступний ({type(exc).__name__})"
+                error_code = getattr(exc, "winerror", None) or getattr(exc, "errno", None)
+                reason = type(exc).__name__ if error_code is None else f"{type(exc).__name__}, код {error_code}"
+                status = f"SSH поки недоступний ({reason})"
+                disconnected.add(address)
             except ImportFailed:
                 raise
             except ProvisionError:
@@ -261,6 +275,9 @@ def wait_for_peers(peers, password, key, seconds, action, ready, *, previous_key
                 if candidate is not None:
                     candidate.close()
             last_status[address] = status
+        if report_reconnect and not reported_outage and all(address in disconnected for address, _ in peers):
+            LOG.info("Чекаємо, поки роутер знову відповість через SSH.")
+            reported_outage = True
         remaining = deadline - time.monotonic()
         if remaining > 0:
             time.sleep(min(POLL_SECONDS, remaining))
@@ -289,7 +306,7 @@ def request_advanced(channel):
     raise ProvisionError("RouterOS не підтвердив, що очікує фізичне підтвердження зміни режиму.")
 
 
-def reboot_to_advanced(client, address, password, key, mode, boot_wait, *, source_address=None):
+def reboot_to_advanced(client, address, password, key, mode, boot_wait, *, source_address=None, keep_network=None):
     before_uptime = uptime(client)
     before_time = time.monotonic()
 
@@ -301,6 +318,7 @@ def reboot_to_advanced(client, address, password, key, mode, boot_wait, *, sourc
         checked(client, ":execute { :delay 2s; /system/reboot; }", "перезавантаження")
         return wait_for_router(
             address, password, key, boot_wait, "перезавантаження", restarted, source_address=source_address,
+            keep_network=keep_network, report_reconnect=True,
         )
 
     with client.get_transport().open_session(timeout=10) as channel:
@@ -328,6 +346,7 @@ def reboot_to_advanced(client, address, password, key, mode, boot_wait, *, sourc
         return wait_for_router(
             address, password, key, ACTIVATION_SECONDS + boot_wait,
             "підтвердження та перезавантаження в режимі advanced", confirmed, source_address=source_address,
+            keep_network=keep_network, report_reconnect=True,
         )
 
 
@@ -376,7 +395,7 @@ def upload_upgrade_and_reboot(client, packages):
             raise
 
 
-def update_routeros(client, address, password, key, current, boot_wait, *, source_address=None):
+def update_routeros(client, address, password, key, current, boot_wait, *, source_address=None, keep_network=None):
     target = stable_release()
     if version_key(current) >= version_key(target):
         LOG.info("RouterOS %s уже актуальна.", current)
@@ -403,6 +422,7 @@ def update_routeros(client, address, password, key, current, boot_wait, *, sourc
 
     updated, _ = wait_for_router(
         address, password, key, boot_wait, "оновлення RouterOS", upgraded, source_address=source_address,
+        keep_network=keep_network, report_reconnect=True,
     )
     try:
         confirmed = installed_package_names(updated, target)
@@ -639,7 +659,10 @@ def provision(args, config, current_password, new_password, *, peers=None, sourc
         sessions.enter_context(client)
         LOG.info("[2/8] %s. Вхід із новим паролем підтверджено.", board)
         LOG.info("[3/8] Перевіряємо версію RouterOS Stable.")
-        updated = update_routeros(client, initial, new_password, fingerprint, version, args.boot_wait, source_address=source_address)
+        updated = update_routeros(
+            client, initial, new_password, fingerprint, version, args.boot_wait,
+            source_address=source_address, keep_network=keep_network,
+        )
         if updated is not client:
             client = sessions.enter_context(updated)
         mode = query(client, MODE, "поточний режим")
@@ -650,7 +673,8 @@ def provision(args, config, current_password, new_password, *, peers=None, sourc
         else:
             LOG.info("[4/8] Перемикаємо режим %s → advanced.", mode)
         rebooted, _ = reboot_to_advanced(
-            client, initial, new_password, fingerprint, mode, args.boot_wait, source_address=source_address,
+            client, initial, new_password, fingerprint, mode, args.boot_wait,
+            source_address=source_address, keep_network=keep_network,
         )
     with rebooted:
         mode = query(rebooted, MODE, "режим після перезавантаження")
@@ -672,7 +696,7 @@ def provision(args, config, current_password, new_password, *, peers=None, sourc
         router, _ = wait_for_peers(
             peers, new_password, args.after_host_key, args.boot_wait,
             "підтвердження імпорту після скидання", lambda candidate: import_ready(candidate, token),
-            previous_key=fingerprint,
+            previous_key=fingerprint, keep_network=keep_network, report_reconnect=True,
         )
     except RouterWaitTimeout as exc:
         raise ProvisionError(
