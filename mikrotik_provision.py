@@ -16,7 +16,9 @@ import time
 import uuid
 
 import paramiko
+from paramiko.auth_strategy import AuthStrategy
 
+from factory_passwords import FactoryPasswordFileError, FactoryPasswords
 from identity_sequence import IdentitySequenceError, SeriesName, allocate_identity, check_exact_identity
 from routeros_config import IdentityConfigError, numbered_identity, override_identity_name, static_ipv4_addresses
 from routeros_release import ReleaseError, download_packages, stable_release, version_key
@@ -24,6 +26,7 @@ from windows_lan import (
     FACTORY_HOST,
     LanNotReady,
     LanSetupError,
+    factory_peer_mac,
     find_adapter,
     is_elevated,
     refresh_temporary_address,
@@ -42,6 +45,7 @@ POLL_SECONDS = 3
 NETWORK_RETRY_SECONDS = 15
 LEASE_REFRESH_SECONDS = 15 * 60
 SEQUENCE_FILE = "router-sequence.sqlite3"
+FACTORY_PASSWORD_FILE = "factory-passwords.csv"
 DEFAULT_LOG_FILE = "mikrotik-provision.log"
 FIRST_NAME_PROMPT = "Початкова назва роутера > "
 FACTORY_PASSWORD_PROMPT = "Заводський пароль > "
@@ -62,6 +66,33 @@ class RouterWaitTimeout(ProvisionError):
 
 class RouterPasswordRejected(ProvisionError):
     pass
+
+
+class FactoryPasswordUnavailable(ProvisionError):
+    pass
+
+
+class FactoryPasswordAuth(AuthStrategy):
+    def __init__(self, passwords, adapter):
+        super().__init__(ssh_config=None)
+        self.passwords = passwords
+        self.adapter = adapter
+        self.credential = None
+
+    def authenticate(self, transport):
+        # The SSH host-key check has passed, and the TCP connection populated the neighbor cache.
+        try:
+            mac = factory_peer_mac(self.adapter)
+        except LanSetupError:
+            mac = None
+        if not mac:
+            raise FactoryPasswordUnavailable("Windows не визначила MAC-адресу роутера.")
+        self.credential = self.passwords.for_mac(mac)
+        if self.credential is None:
+            raise FactoryPasswordUnavailable("У CSV немає однозначного збігу для цього роутера.")
+        transport.auth_password("admin", self.credential.password)
+        if not transport.is_authenticated():
+            raise paramiko.AuthenticationException("SSH потребує додаткового способу входу.")
 
 
 class DesktopArgumentParser(argparse.ArgumentParser):
@@ -99,11 +130,14 @@ def connect(address, password, expected_key, *, source_address=None, completed_k
     try:
         if source_address:
             connection = socket.create_connection(address, timeout=5, source_address=(source_address, 0))
+        if isinstance(password, FactoryPasswordAuth):
+            authentication = {"auth_strategy": password}
+        else:
+            authentication = {"username": "admin", "password": password, "look_for_keys": False, "allow_agent": False}
         client.connect(
-            host, port=port, username="admin", password=password,
-            look_for_keys=False, allow_agent=False,
+            host, port=port,
             timeout=5, banner_timeout=5, auth_timeout=5, channel_timeout=10,
-            sock=connection,
+            sock=connection, **authentication,
         )
     except Exception:
         client.close()
@@ -233,7 +267,7 @@ def prepare_windows_lan(args, source, cleanup):
     adapter = find_adapter()
     peers = import_peers(args, source, adapter)
     if not adapter.needs_factory_address:
-        return peers, None, None
+        return peers, None, None, adapter
     if not is_elevated():
         LOG.info("Підтвердьте запит Windows, щоб додати тимчасову IP-адресу для MikroTik.")
         signal_operator()
@@ -241,7 +275,7 @@ def prepare_windows_lan(args, source, cleanup):
         return None
     reserved = tuple(host for (host, _), _ in peers)
     address = cleanup.enter_context(temporary_address(adapter, reserved))
-    return peers, address, keep_temporary_address(adapter, address)
+    return peers, address, keep_temporary_address(adapter, address), adapter
 
 
 def wait_for_router(address, password, key, seconds, action, ready=None, *, previous_key=None, auth_hint=None,
@@ -506,13 +540,16 @@ def stage_config(client, config, token, startup_delay):
     return config_path
 
 
-def router_sequence_key(client):
+def router_sequence_key(client, *, expected_serial=None):
     for menu in ("routerboard", "license"):
         output = command(client, f"/system/{menu}/print", "визначення ідентифікатора роутера")
         match = re.search(
             r'(?m)^[ \t]*(serial-number|software-id|system-id):[ \t]*"?([A-Za-z0-9_+/=-]+)"?[ \t\r]*$',
             output,
         )
+        if menu == "routerboard" and expected_serial is not None:
+            if not match or match[1] != "serial-number" or match[2].casefold() != expected_serial.casefold():
+                raise FactoryPasswordUnavailable("Серійний номер роутера не збігається із записом у CSV.")
         if match:
             return hashlib.sha256(f"{match[1]}:{match[2]}".encode("ascii")).hexdigest()
     raise ProvisionError("Не вдалося визначити серійний номер або ідентифікатор RouterOS для нумерації.")
@@ -629,7 +666,7 @@ def import_peers(args, source, adapter=None):
 
 
 def provision(args, config, current_password, new_password, *, peers=None, source_address=None, keep_network=None,
-              completed_key=None, requested_identity=None):
+              completed_key=None, requested_identity=None, factory_auth=None):
     initial = (args.host, args.port)
     source = config.decode("utf-8")
     identity = requested_identity or numbered_identity(source)
@@ -642,7 +679,7 @@ def provision(args, config, current_password, new_password, *, peers=None, sourc
         raise ProvisionError("MIKROTIK_NEW_PASSWORD має містити новий пароль.")
     token = uuid.uuid4().hex[:12]
     interactive_password = current_password is None
-    if interactive_password:
+    if interactive_password and factory_auth is None:
         print("Заводський пароль указано на роутері або коробці. Для порожнього пароля натисніть Enter.", flush=True)
         current_password = read_operator_input(FACTORY_PASSWORD_PROMPT)
     LOG.info("[1/8] Чекаємо на підключення до MikroTik (%s:%s).", *initial)
@@ -650,20 +687,33 @@ def provision(args, config, current_password, new_password, *, peers=None, sourc
         "Початковий вхід відхилено. Перевірте MIKROTIK_INITIAL_PASSWORD."
     )
     initial_wait = None if args.settings is not None else args.boot_wait
+    router_id = None
     while True:
         try:
             client, fingerprint = wait_for_router(
-                initial, current_password, args.initial_host_key, initial_wait, "початкове підключення",
+                initial, factory_auth or current_password, args.initial_host_key, initial_wait, "початкове підключення",
                 auth_hint=auth_hint, source_address=source_address, keep_network=keep_network, completed_key=completed_key,
             )
-        except RouterPasswordRejected:
+            if factory_auth is not None:
+                with ExitStack() as verification:
+                    verification.enter_context(client)
+                    credential = factory_auth.credential
+                    router_id = router_sequence_key(client, expected_serial=credential.serial)
+                    current_password = credential.password
+                    verification.pop_all()
+                LOG.info("Заводський пароль взято з CSV.")
+        except (RouterPasswordRejected, FactoryPasswordUnavailable) as exc:
             if not interactive_password:
                 raise
-            LOG.warning("Роутер відхилив пароль. Звірте його з етикеткою та введіть ще раз.")
+            if factory_auth is not None:
+                reason = "Роутер відхилив пароль із CSV." if isinstance(exc, RouterPasswordRejected) else str(exc)
+                LOG.warning("%s Введіть заводський пароль з етикетки. Для порожнього пароля натисніть Enter.", reason)
+                factory_auth = None
+            else:
+                LOG.warning("Роутер відхилив пароль. Звірте його з етикеткою та введіть ще раз.")
             current_password = read_operator_input(FACTORY_PASSWORD_PROMPT)
         else:
             break
-    router_id = None
     with client:
         version = query(client, "[/system/resource/get version]", "версія RouterOS")
         board = query(client, "[/system/resource/get board-name]", "модель MikroTik")
@@ -671,7 +721,8 @@ def provision(args, config, current_password, new_password, *, peers=None, sourc
         if not match or tuple(map(int, match.groups())) < (7, 17):
             raise ProvisionError(f"{board}, RouterOS {version}. Потрібен RouterOS 7.17 або новіший.")
         if requested_identity is not None:
-            router_id = router_sequence_key(client)
+            if router_id is None:
+                router_id = router_sequence_key(client)
             check_exact_identity(sequence_file, requested_identity, router_id)
         if current_password != new_password:
             checked(client, f"/user/set admin password={ros_string(new_password)}", "зміна пароля admin")
@@ -834,6 +885,8 @@ def parse_args(default_settings=None):
         parser.error("журнал не може мати розширення .rsc")
     if args.settings is not None and args.settings.resolve() == args.log.resolve():
         parser.error("файл налаштувань і журнал мають різні шляхи")
+    if default_settings is not None and default_settings.with_name(FACTORY_PASSWORD_FILE).resolve() == args.log.resolve():
+        parser.error(f"назва {FACTORY_PASSWORD_FILE} використовується для заводських паролів")
     sequence_file = (args.settings or args.config).absolute().with_name(SEQUENCE_FILE)
     if sequence_file.resolve() == args.log.resolve():
         parser.error(f"назва {SEQUENCE_FILE} використовується для нумерації роутерів")
@@ -880,6 +933,16 @@ def wait_for_next_router():
     return True
 
 
+def read_factory_passwords(folder):
+    try:
+        return FactoryPasswords.read(folder / FACTORY_PASSWORD_FILE)
+    except FileNotFoundError:
+        return None
+    except FactoryPasswordFileError as exc:
+        LOG.warning("%s Програма попросить ввести заводський пароль.", exc)
+        return None
+
+
 def main(default_settings=None):
     """Return an exit code, or None when an elevated instance takes over."""
     logging.getLogger("paramiko").setLevel(logging.CRITICAL)
@@ -901,6 +964,7 @@ def main(default_settings=None):
         LOG.info("Файл конфігурації — %s", args.config.name)
         config = source.encode("utf-8")
         interactive = args.settings is not None
+        direct_windows_lan = interactive and sys.platform == "win32" and args.host == FACTORY_HOST
         if interactive:
             print("Під’єднайте ПК до LAN-порту MikroTik і ввімкніть роутер.", flush=True)
             signal_operator()
@@ -908,13 +972,25 @@ def main(default_settings=None):
         new_password = "admin" if interactive else os.environ.get("MIKROTIK_NEW_PASSWORD", "admin")
         completed_key = None
         requested_identity = None
+        passwords = None
         while True:
             with ExitStack() as cleanup:
-                if interactive and sys.platform == "win32" and args.host == FACTORY_HOST:
+                factory_auth = None
+                if direct_windows_lan:
                     prepared = wait_for_lan(lambda: prepare_windows_lan(args, source, cleanup))
                     if prepared is None:
                         return None
-                    peers, local_address, keep_network = prepared
+                    peers, local_address, keep_network, adapter = prepared
+                    if default_settings is not None and requested_identity is None:
+                        passwords = read_factory_passwords(default_settings.parent)
+                    if passwords is not None:
+                        factory_auth = FactoryPasswordAuth(passwords, adapter)
+                        if local_address is None:
+                            factory_host = IPv4Address(FACTORY_HOST)
+                            local_address = str(max(
+                                (address for address in adapter.addresses if factory_host in address.network),
+                                key=lambda address: address.network.prefixlen,
+                            ).ip)
                 else:
                     peers, local_address, keep_network = import_peers(args, source), None, None
                 if default_settings is not None and requested_identity is None:
@@ -922,6 +998,7 @@ def main(default_settings=None):
                 completed_key = provision(
                     args, config, current_password, new_password, peers=peers, source_address=local_address,
                     keep_network=keep_network, completed_key=completed_key, requested_identity=requested_identity,
+                    factory_auth=factory_auth,
                 )
             if default_settings is None or not wait_for_next_router():
                 break

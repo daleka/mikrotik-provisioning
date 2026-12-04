@@ -124,6 +124,17 @@ ConvertTo-Json -InputObject $adapters -Depth 4 -Compress
     return EthernetAdapter(adapter["index"], adapter["name"], local_addresses, needs_factory_address)
 
 
+def factory_peer_mac(adapter):
+    output = _powershell(f"""
+Get-NetNeighbor -InterfaceIndex {int(adapter.index)} -IPAddress '{FACTORY_HOST}' `
+    -AddressFamily IPv4 -PolicyStore ActiveStore -ErrorAction SilentlyContinue |
+    Where-Object {{ $_.State -notin @('Incomplete', 'Unreachable') }} |
+    Select-Object -ExpandProperty LinkLayerAddress
+""")
+    addresses = set(output.splitlines())
+    return addresses.pop() if len(addresses) == 1 else None
+
+
 def _configure_temporary_address(adapter, candidates, *, renew=False):
     index = int(adapter.index)
     interface_name = adapter.name.replace("'", "''")
