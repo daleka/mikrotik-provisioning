@@ -20,7 +20,16 @@ import paramiko
 from identity_sequence import IdentitySequenceError, allocate_identity
 from routeros_config import IdentityConfigError, numbered_identity, static_ipv4_addresses
 from routeros_release import ReleaseError, download_packages, stable_release, version_key
-from windows_lan import FACTORY_HOST, LanSetupError, find_adapter, is_elevated, relaunch_elevated, temporary_address
+from windows_lan import (
+    FACTORY_HOST,
+    LanNotReady,
+    LanSetupError,
+    find_adapter,
+    is_elevated,
+    refresh_temporary_address,
+    relaunch_elevated,
+    temporary_address,
+)
 
 
 LOG = logging.getLogger("mikrotik")
@@ -30,6 +39,7 @@ VALUE = "MIKROTIK_VALUE="
 ACK = "MIKROTIK_ACCEPTED"
 ACTIVATION_SECONDS = 300
 POLL_SECONDS = 3
+LEASE_REFRESH_SECONDS = 15 * 60
 SEQUENCE_FILE = "router-sequence.sqlite3"
 
 
@@ -147,19 +157,73 @@ def uptime(client):
     return int(query(client, UPTIME, "час роботи RouterOS"))
 
 
+def wait_for_lan(prepare):
+    next_log = 0
+    while True:
+        try:
+            return prepare()
+        except LanNotReady as exc:
+            now = time.monotonic()
+            if now >= next_log:
+                LOG.info("%s Програма продовжує пошук. Щоб зупинити його, натисніть Ctrl+C.", exc)
+                next_log = now + 15
+            time.sleep(POLL_SECONDS)
+
+
+def keep_temporary_address(adapter, address):
+    next_refresh = time.monotonic() + LEASE_REFRESH_SECONDS
+    ready = True
+
+    def keep_alive():
+        nonlocal next_refresh, ready
+        now = time.monotonic()
+        if now < next_refresh:
+            return ready
+        try:
+            refresh_temporary_address(adapter, address)
+        except LanSetupError as exc:
+            LOG.info("Тимчасова адреса Windows поки недоступна. Спробуємо знову. %s", exc)
+            next_refresh = now + 15
+            ready = False
+        else:
+            next_refresh = now + LEASE_REFRESH_SECONDS
+            ready = True
+        return ready
+
+    return keep_alive
+
+
+def prepare_windows_lan(args, source, cleanup):
+    adapter = find_adapter()
+    peers = import_peers(args, source, adapter)
+    if not adapter.needs_factory_address:
+        return peers, None, None
+    if not is_elevated():
+        LOG.info("Підтвердьте запит Windows, щоб додати тимчасову IP-адресу для MikroTik.")
+        relaunch_elevated()
+        return None
+    reserved = tuple(host for (host, _), _ in peers)
+    address = cleanup.enter_context(temporary_address(adapter, reserved))
+    return peers, address, keep_temporary_address(adapter, address)
+
+
 def wait_for_router(address, password, key, seconds, action, ready=None, *, previous_key=None, auth_hint=None,
-                    source_address=None):
+                    source_address=None, keep_network=None):
     return wait_for_peers(
         ((address, source_address),), password, key, seconds, action, ready,
-        previous_key=previous_key, auth_hint=auth_hint,
+        previous_key=previous_key, auth_hint=auth_hint, keep_network=keep_network,
     )
 
 
-def wait_for_peers(peers, password, key, seconds, action, ready, *, previous_key=None, auth_hint=None):
-    deadline = time.monotonic() + seconds
+def wait_for_peers(peers, password, key, seconds, action, ready, *, previous_key=None, auth_hint=None,
+                   keep_network=None):
+    deadline = float("inf") if seconds is None else time.monotonic() + seconds
     next_log = {}
     multiple = len(peers) > 1
     while time.monotonic() < deadline:
+        if keep_network is not None and not keep_network():
+            time.sleep(POLL_SECONDS)
+            continue
         for address, source_address in peers:
             if time.monotonic() >= deadline:
                 break
@@ -534,7 +598,7 @@ def import_peers(args, source, adapter=None):
     return tuple(((host, port), bind_address) for host, bind_address in direct.items())
 
 
-def provision(args, config, current_password, new_password, *, peers=None, source_address=None):
+def provision(args, config, current_password, new_password, *, peers=None, source_address=None, keep_network=None):
     initial = (args.host, args.port)
     source = config.decode("utf-8")
     identity = numbered_identity(source)
@@ -547,13 +611,16 @@ def provision(args, config, current_password, new_password, *, peers=None, sourc
         raise ProvisionError("MIKROTIK_NEW_PASSWORD має містити новий пароль.")
     token = uuid.uuid4().hex[:12]
     LOG.info("Запуск %s · %s:%s → %s · %s", token, *initial, post_import, args.config)
-    LOG.info("[1/8] Підключення до роутера. Якщо його щойно ввімкнули, програма дочекається запуску.")
+    LOG.info("[1/8] Підключення до роутера.")
     auth_hint = "Початковий вхід відхилено. Перевірте MIKROTIK_INITIAL_PASSWORD."
+    initial_wait = args.boot_wait
     if args.settings is not None:
+        LOG.info("Чекаємо, поки MikroTik відповість через SSH. Щоб зупинити пошук, натисніть Ctrl+C.")
         auth_hint = "Роутер відхилив пароль. Звірте його з коробкою або етикеткою та запустіть програму знову."
+        initial_wait = None
     client, fingerprint = wait_for_router(
-        initial, current_password, args.initial_host_key, args.boot_wait, "початкове підключення", auth_hint=auth_hint,
-        source_address=source_address,
+        initial, current_password, args.initial_host_key, initial_wait, "початкове підключення", auth_hint=auth_hint,
+        source_address=source_address, keep_network=keep_network,
     )
     with client:
         version = query(client, "[/system/resource/get version]", "версія RouterOS")
@@ -693,7 +760,7 @@ def parse_args(default_settings=None):
     parser.add_argument("--scripts", nargs=2, metavar=("SCRIPT_1", "SCRIPT_2"))
     parser.add_argument("--script-check", choices=("started", "running"), default="started")
     parser.add_argument("--script-wait", type=int, default=120, help="секунди очікування запуску скриптів")
-    parser.add_argument("--boot-wait", type=int, default=240, help="секунди очікування після перезавантаження")
+    parser.add_argument("--boot-wait", type=int, default=240, help="секунди очікування на етапах перезавантаження")
     parser.add_argument("--startup-delay", type=int, default=10, help="затримка перед імпортом на роутері, секунди")
     parser.add_argument("--log", type=Path, default=Path("mikrotik-provision.log"), help="локальний UTF-8 лог")
     settings_path, _ = settings_parser.parse_known_args()
@@ -752,21 +819,16 @@ def main(default_settings=None):
             raise ProvisionError("Потрібен непорожній текстовий файл .rsc у UTF-8.")
         LOG.info("Знайдено локальний файл конфігурації — %s", args.config)
         with ExitStack() as cleanup:
-            local_address = None
-            adapter = None
             if args.settings is not None:
                 print("\nНалаштування роутера MikroTik\n")
                 print("1. Під'єднайте ПК кабелем до LAN-порту роутера та ввімкніть живлення.", flush=True)
-                if sys.platform == "win32" and args.host == FACTORY_HOST:
-                    adapter = find_adapter()
-            peers = import_peers(args, source, adapter)
-            if adapter is not None and adapter.needs_factory_address:
-                if not is_elevated():
-                    LOG.info("Підтвердьте запит Windows, щоб додати тимчасову IP-адресу для MikroTik.")
-                    relaunch_elevated()
+            if args.settings is not None and sys.platform == "win32" and args.host == FACTORY_HOST:
+                prepared = wait_for_lan(lambda: prepare_windows_lan(args, source, cleanup))
+                if prepared is None:
                     return 0
-                reserved = tuple(host for (host, _), _ in peers)
-                local_address = cleanup.enter_context(temporary_address(adapter, reserved))
+                peers, local_address, keep_network = prepared
+            else:
+                peers, local_address, keep_network = import_peers(args, source), None, None
             if args.settings is not None:
                 print("2. Знайдіть заводський пароль на коробці або на етикетці роутера.")
                 print("   Перевірте введений пароль перед Enter. Якщо пароль порожній, просто натисніть Enter.\n", flush=True)
@@ -775,7 +837,8 @@ def main(default_settings=None):
             else:
                 current_password = os.environ.get("MIKROTIK_INITIAL_PASSWORD", "")
                 new_password = os.environ.get("MIKROTIK_NEW_PASSWORD", "admin")
-            provision(args, source.encode("utf-8"), current_password, new_password, peers=peers, source_address=local_address)
+            provision(args, source.encode("utf-8"), current_password, new_password,
+                      peers=peers, source_address=local_address, keep_network=keep_network)
     except KeyboardInterrupt:
         LOG.error("Виконання перервано.")
         return 130
@@ -790,6 +853,6 @@ if __name__ == "__main__":
     standalone_launch = getattr(sys, "frozen", False) and len(sys.argv) == 1
     settings_file = Path(sys.executable).with_name("settings.json") if standalone_launch else None
     result = main(settings_file)
-    if standalone_launch:
+    if standalone_launch and result != 130:
         time.sleep(12)
     raise SystemExit(result)

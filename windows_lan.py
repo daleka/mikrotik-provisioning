@@ -14,10 +14,15 @@ import sys
 FACTORY_HOST = "192.168.88.1"
 KNOWN_PC_ADDRESS = "172.20.6.1"
 TEMPORARY_ADDRESSES = ("192.168.88.254", "192.168.88.253", "192.168.88.252")
+_WAIT_FOR_LINK = "MIKROTIK_WAIT_FOR_LINK"
 LOG = logging.getLogger("mikrotik")
 
 
 class LanSetupError(Exception):
+    pass
+
+
+class LanNotReady(LanSetupError):
     pass
 
 
@@ -90,7 +95,7 @@ ConvertTo-Json -InputObject $adapters -Depth 4 -Compress
     except ValueError as exc:
         raise LanSetupError("Windows не повернула список мережевих адаптерів Ethernet.") from exc
     if not adapters:
-        raise LanSetupError("Під’єднайте кабель до Ethernet-порту ПК і LAN-порту ввімкненого MikroTik та запустіть програму знову.")
+        raise LanNotReady("Очікування Ethernet. Під’єднайте кабель до LAN-порту ввімкненого MikroTik.")
     factory = IPv4Address(FACTORY_HOST)
     addresses = [address for adapter in adapters for address in adapter["addresses"]]
     if any(address["IPAddress"] == FACTORY_HOST for address in addresses):
@@ -102,7 +107,7 @@ ConvertTo-Json -InputObject $adapters -Depth 4 -Compress
     candidates = known or adapters
     if len(candidates) != 1:
         names = ", ".join(adapter["name"] for adapter in candidates)
-        raise LanSetupError(f"Підключено кілька Ethernet-адаптерів ({names}). Залиште підключеним лише кабель до MikroTik і запустіть програму знову.")
+        raise LanNotReady(f"Підключено кілька Ethernet-адаптерів ({names}). Залиште підключеним лише кабель до MikroTik.")
     adapter, = candidates
     local_addresses = tuple(
         IPv4Interface(f'{address["IPAddress"]}/{address["PrefixLength"]}')
@@ -110,8 +115,82 @@ ConvertTo-Json -InputObject $adapters -Depth 4 -Compress
     )
     needs_factory_address = not any(factory in address.network for address in local_addresses)
     if needs_factory_address and adapter["dhcp"] != "Disabled":
-        raise LanSetupError(f"На адаптері {adapter['name']} увімкнено DHCP. Для тимчасової IP-адреси потрібен Ethernet-адаптер зі статичною IPv4.")
+        raise LanNotReady(f"Очікування адреси від DHCP на Ethernet-адаптері {adapter['name']}.")
     return EthernetAdapter(adapter["index"], adapter["name"], local_addresses, needs_factory_address)
+
+
+def _configure_temporary_address(adapter, candidates, *, renew=False):
+    index = int(adapter.index)
+    interface_name = adapter.name.replace("'", "''")
+    address_list = ", ".join(f"'{address}'" for address in candidates)
+    renew_flag = "$true" if renew else "$false"
+    address = _powershell(f"""
+$ip = Get-NetIPInterface -InterfaceIndex {index} -AddressFamily IPv4 -ConnectionState Connected -PolicyStore ActiveStore -ErrorAction SilentlyContinue
+if (-not $ip -or $ip.InterfaceAlias -ne '{interface_name}') {{
+    '{_WAIT_FOR_LINK}'
+    return
+}}
+if ($ip.Dhcp -ne 'Disabled') {{
+    '{_WAIT_FOR_LINK}'
+    return
+}}
+$used = @(Get-NetIPAddress -AddressFamily IPv4 -PolicyStore ActiveStore)
+$lifetime = New-TimeSpan -Hours 1
+$existing = @()
+$created = $false
+if ({renew_flag}) {{
+    $address = @({address_list})[0]
+    $existing = @($used | Where-Object {{ $_.IPAddress -eq $address }})
+    if ($existing) {{
+        $entry = $existing[0]
+        if ($existing.Count -ne 1 -or $entry.InterfaceIndex -ne {index} -or $entry.PrefixLength -ne 24 `
+                -or -not $entry.SkipAsSource -or $entry.ValidLifetime -gt $lifetime) {{
+            throw 'Windows уже використовує тимчасову IP-адресу з іншими параметрами.'
+        }}
+        Set-NetIPAddress -InputObject $entry -PreferredLifetime $lifetime -ValidLifetime $lifetime -Confirm:$false
+    }}
+}} else {{
+    $address = @({address_list}) |
+        Where-Object {{ $_ -notin $used.IPAddress }} | Select-Object -First 1
+    if (-not $address) {{
+        throw 'Windows уже використовує всі передбачені тимчасові адреси в мережі MikroTik.'
+    }}
+}}
+if (-not $existing) {{
+    New-NetIPAddress -InterfaceIndex {index} -IPAddress $address -PrefixLength 24 -AddressFamily IPv4 `
+        -PolicyStore ActiveStore -SkipAsSource $true -PreferredLifetime $lifetime -ValidLifetime $lifetime -Confirm:$false | Out-Null
+    $created = $true
+}}
+try {{
+    for ($attempt = 0; $attempt -lt 20; $attempt++) {{
+        $state = (Get-NetIPAddress -InterfaceIndex {index} -IPAddress $address -PolicyStore ActiveStore -ErrorAction SilentlyContinue).AddressState
+        if ($state -eq 'Preferred') {{
+            $address
+            return
+        }}
+        if ($state -eq 'Duplicate') {{
+            throw 'Тимчасова IP-адреса вже використовується в мережі.'
+        }}
+        Start-Sleep -Milliseconds 500
+    }}
+    '{_WAIT_FOR_LINK}'
+}} finally {{
+    if ($created -and $state -ne 'Preferred') {{
+        Remove-NetIPAddress -InterfaceIndex {index} -IPAddress $address -PolicyStore ActiveStore -Confirm:$false -ErrorAction SilentlyContinue
+    }}
+}}
+""")
+    if address == _WAIT_FOR_LINK:
+        raise LanNotReady("Очікування Ethernet. Windows ще готує мережеве підключення до MikroTik.")
+    if address not in candidates:
+        raise LanSetupError("Windows не підтвердила тимчасову IP-адресу.")
+    return address
+
+
+def refresh_temporary_address(adapter, address):
+    if address not in TEMPORARY_ADDRESSES:
+        raise LanSetupError("Windows отримала невідому тимчасову IP-адресу.")
+    _configure_temporary_address(adapter, (address,), renew=True)
 
 
 @contextmanager
@@ -120,41 +199,7 @@ def temporary_address(adapter, reserved_addresses=()):
     candidates = tuple(address for address in TEMPORARY_ADDRESSES if address not in reserved_addresses)
     if not candidates:
         raise LanSetupError("Усі тимчасові адреси в заводській підмережі зарезервовані для роутера.")
-    address_list = ", ".join(f"'{address}'" for address in candidates)
-    address = _powershell(f"""
-$ip = Get-NetIPInterface -InterfaceIndex {index} -AddressFamily IPv4 -PolicyStore ActiveStore
-if ($ip.Dhcp -ne 'Disabled') {{
-    throw 'Для цього Ethernet-адаптера ввімкнено DHCP. Тимчасову адресу не додано.'
-}}
-$used = (Get-NetIPAddress -AddressFamily IPv4 -PolicyStore ActiveStore).IPAddress
-$address = @({address_list}) |
-    Where-Object {{ $_ -notin $used }} | Select-Object -First 1
-if (-not $address) {{
-    throw 'Windows уже використовує всі передбачені тимчасові адреси в мережі MikroTik.'
-}}
-$lifetime = New-TimeSpan -Hours 1
-New-NetIPAddress -InterfaceIndex {index} -IPAddress $address -PrefixLength 24 -AddressFamily IPv4 `
-    -PolicyStore ActiveStore -SkipAsSource $true -PreferredLifetime $lifetime -ValidLifetime $lifetime -Confirm:$false | Out-Null
-try {{
-    for ($attempt = 0; $attempt -lt 20; $attempt++) {{
-        $state = (Get-NetIPAddress -InterfaceIndex {index} -IPAddress $address -PolicyStore ActiveStore).AddressState
-        if ($state -eq 'Preferred') {{
-            $address
-            return
-        }}
-        if ($state -ne 'Tentative') {{
-            break
-        }}
-        Start-Sleep -Milliseconds 500
-    }}
-    throw 'Windows не змогла активувати тимчасову IP-адресу. Перевірте кабель і перезапустіть програму.'
-}} catch {{
-    Remove-NetIPAddress -InterfaceIndex {index} -IPAddress $address -PolicyStore ActiveStore -Confirm:$false -ErrorAction SilentlyContinue
-    throw
-}}
-""")
-    if address not in candidates:
-        raise LanSetupError("Windows не підтвердила додавання тимчасової IP-адреси.")
+    address = _configure_temporary_address(adapter, candidates)
     LOG.info("Windows · %s · додано тимчасову IPv4-адресу %s/24.", adapter.name, address)
     try:
         yield address
