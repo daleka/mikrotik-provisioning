@@ -43,6 +43,7 @@ NETWORK_RETRY_SECONDS = 15
 LEASE_REFRESH_SECONDS = 15 * 60
 SEQUENCE_FILE = "router-sequence.sqlite3"
 DEFAULT_LOG_FILE = "mikrotik-provision.log"
+FACTORY_PASSWORD_PROMPT = "Заводський пароль > "
 
 
 class ProvisionError(Exception):
@@ -54,6 +55,10 @@ class ImportFailed(ProvisionError):
 
 
 class RouterWaitTimeout(ProvisionError):
+    pass
+
+
+class RouterPasswordRejected(ProvisionError):
     pass
 
 
@@ -256,10 +261,14 @@ def wait_for_peers(peers, password, key, seconds, action, ready, *, previous_key
                 if exc.actual != previous_key and not multiple:
                     raise
                 status = "SSH ще показує ключ до скидання" if exc.actual == previous_key else "Ключ SSH не збігається"
+            except paramiko.BadAuthenticationType as exc:
+                status = f"SSH на {address[0]}:{address[1]} не дозволяє вхід за паролем."
+                if not multiple:
+                    raise ProvisionError(status) from exc
             except paramiko.AuthenticationException as exc:
                 status = auth_hint or f"Роутер відхилив новий пароль на {address[0]}:{address[1]}."
                 if not multiple:
-                    raise ProvisionError(status) from exc
+                    raise RouterPasswordRejected(status) from exc
             except (OSError, EOFError, paramiko.SSHException) as exc:
                 error_code = getattr(exc, "winerror", None) or getattr(exc, "errno", None)
                 reason = type(exc).__name__ if error_code is None else f"{type(exc).__name__}, код {error_code}"
@@ -633,16 +642,28 @@ def provision(args, config, current_password, new_password, *, peers=None, sourc
     if not new_password:
         raise ProvisionError("MIKROTIK_NEW_PASSWORD має містити новий пароль.")
     token = uuid.uuid4().hex[:12]
+    interactive_password = current_password is None
+    if interactive_password:
+        print("Заводський пароль указано на роутері або коробці. Для порожнього пароля натисніть Enter.", flush=True)
+        current_password = input(FACTORY_PASSWORD_PROMPT)
     LOG.info("[1/8] Чекаємо на підключення до MikroTik (%s:%s).", *initial)
-    auth_hint = "Початковий вхід відхилено. Перевірте MIKROTIK_INITIAL_PASSWORD."
-    initial_wait = args.boot_wait
-    if args.settings is not None:
-        auth_hint = "Роутер відхилив пароль. Звірте його з коробкою або етикеткою та запустіть програму знову."
-        initial_wait = None
-    client, fingerprint = wait_for_router(
-        initial, current_password, args.initial_host_key, initial_wait, "початкове підключення", auth_hint=auth_hint,
-        source_address=source_address, keep_network=keep_network,
+    auth_hint = "Роутер відхилив пароль." if interactive_password else (
+        "Початковий вхід відхилено. Перевірте MIKROTIK_INITIAL_PASSWORD."
     )
+    initial_wait = None if args.settings is not None else args.boot_wait
+    while True:
+        try:
+            client, fingerprint = wait_for_router(
+                initial, current_password, args.initial_host_key, initial_wait, "початкове підключення",
+                auth_hint=auth_hint, source_address=source_address, keep_network=keep_network,
+            )
+        except RouterPasswordRejected:
+            if not interactive_password:
+                raise
+            LOG.warning("Роутер відхилив пароль. Звірте його з етикеткою та введіть ще раз.")
+            current_password = input(FACTORY_PASSWORD_PROMPT)
+        else:
+            break
     with client:
         version = query(client, "[/system/resource/get version]", "версія RouterOS")
         board = query(client, "[/system/resource/get board-name]", "модель MikroTik")
@@ -867,8 +888,7 @@ def main(default_settings=None):
             else:
                 peers, local_address, keep_network = import_peers(args, source), None, None
             if args.settings is not None:
-                print("Заводський пароль указано на роутері або коробці. Для порожнього пароля натисніть Enter.", flush=True)
-                current_password = input("Заводський пароль > ")
+                current_password = None
                 new_password = "admin"
             else:
                 current_password = os.environ.get("MIKROTIK_INITIAL_PASSWORD", "")
