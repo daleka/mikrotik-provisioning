@@ -22,6 +22,7 @@ import wave
 import paramiko
 from paramiko.auth_strategy import AuthStrategy
 
+from console_output import ACTION_COLOR, STAGE_COLOR, SUCCESS_COLOR, ConsoleFormatter, print_action
 from factory_passwords import FactoryPasswordFileError, FactoryPasswords
 from identity_sequence import IdentitySequenceError, SeriesName, allocate_identity, check_exact_identity
 from routeros_config import IdentityConfigError, numbered_identity, override_identity_name, static_ipv4_addresses
@@ -54,6 +55,7 @@ DEFAULT_LOG_FILE = "mikrotik-provision.log"
 FIRST_NAME_PROMPT = "Початкова назва роутера > "
 FACTORY_PASSWORD_PROMPT = "Заводський пароль > "
 NEXT_ROUTER_PROMPT = "Під’єднайте наступний роутер і натисніть Enter. > "
+ACTION_LOG = {"console_color": ACTION_COLOR}
 
 
 class ProvisionError(Exception):
@@ -257,7 +259,12 @@ def signal_operator():
 
 def read_operator_input(prompt):
     signal_operator()
-    return input(prompt)
+    print_action(prompt, end="")
+    return input()
+
+
+def log_stage(number, message, *args):
+    LOG.info(f"[{number}/8] {message}", *args, extra={"console_color": STAGE_COLOR})
 
 
 def wait_for_lan(prepare):
@@ -268,7 +275,8 @@ def wait_for_lan(prepare):
         except LanNotReady as exc:
             message = str(exc)
             if message not in reported:
-                LOG.info("%s Зупинити пошук можна через Ctrl+C.", message)
+                LOG.info("%s Зупинити пошук можна через Ctrl+C.", message,
+                         extra=ACTION_LOG if exc.needs_action else None)
                 reported.add(message)
                 if exc.needs_action:
                     signal_operator()
@@ -304,7 +312,7 @@ def prepare_windows_lan(args, source, cleanup):
     if not adapter.needs_factory_address:
         return peers, None, None, adapter
     if not is_elevated():
-        LOG.info("Підтвердьте запит Windows, щоб додати тимчасову IP-адресу для MikroTik.")
+        LOG.info("Підтвердьте запит Windows, щоб додати тимчасову IP-адресу для MikroTik.", extra=ACTION_LOG)
         signal_operator()
         relaunch_elevated()
         return None
@@ -357,7 +365,7 @@ def wait_for_peers(peers, password, key, seconds, action, ready, *, previous_key
                 if exc.actual == completed_key:
                     status = "Попередній роутер ще підключений"
                     if not reported_completed:
-                        LOG.info("%s. Очікуємо наступний.", status)
+                        LOG.info("%s. Очікуємо наступний.", status, extra=ACTION_LOG)
                         reported_completed = True
                         signal_operator()
                 else:
@@ -410,7 +418,7 @@ def request_advanced(channel):
             raise ProvisionError(f"RouterOS відхилив запит зміни режиму. {notice.strip()}")
         if ("power" in notice or "button" in notice) and re.search(r"activat|confirm", notice):
             LOG.info("ВАША ДІЯ. Повністю вимкніть живлення роутера. Коли індикатор живлення згасне, зачекайте 3 секунди "
-                     "й увімкніть роутер знову. Зробіть це протягом 5 хвилин.")
+                     "й увімкніть роутер знову. Зробіть це протягом 5 хвилин.", extra=ACTION_LOG)
             signal_operator()
             return
         if channel.exit_status_ready() and not (stdout or stderr):
@@ -715,9 +723,9 @@ def provision(args, config, current_password, new_password, *, peers=None, sourc
     token = uuid.uuid4().hex[:12]
     interactive_password = current_password is None
     if interactive_password and factory_auth is None:
-        print("Заводський пароль указано на роутері або коробці. Для порожнього пароля натисніть Enter.", flush=True)
+        print_action("Заводський пароль указано на роутері або коробці. Для порожнього пароля натисніть Enter.")
         current_password = read_operator_input(FACTORY_PASSWORD_PROMPT)
-    LOG.info("[1/8] Чекаємо на підключення до MikroTik (%s:%s).", *initial)
+    log_stage(1, "Чекаємо на підключення до MikroTik (%s:%s).", *initial)
     auth_hint = "Роутер відхилив пароль." if interactive_password else (
         "Початковий вхід відхилено. Перевірте MIKROTIK_INITIAL_PASSWORD."
     )
@@ -767,8 +775,8 @@ def provision(args, config, current_password, new_password, *, peers=None, sourc
         raise ProvisionError("Вхід із новим паролем відхилено.") from exc
     with ExitStack() as sessions:
         sessions.enter_context(client)
-        LOG.info("[2/8] %s. Вхід із новим паролем підтверджено.", board)
-        LOG.info("[3/8] Перевіряємо версію RouterOS Stable.")
+        log_stage(2, "%s. Вхід із новим паролем підтверджено.", board)
+        log_stage(3, "Перевіряємо версію RouterOS Stable.")
         updated = update_routeros(
             client, initial, new_password, fingerprint, version, args.boot_wait,
             source_address=source_address, keep_network=keep_network,
@@ -779,9 +787,9 @@ def provision(args, config, current_password, new_password, *, peers=None, sourc
         if mode not in {"home", "basic", "advanced", "rose"}:
             raise ProvisionError(f"Не розпізнано режим RouterOS. {mode}")
         if mode == "advanced":
-            LOG.info("[4/8] Режим advanced активний. Перезавантажуємо роутер.")
+            log_stage(4, "Режим advanced активний. Перезавантажуємо роутер.")
         else:
-            LOG.info("[4/8] Перемикаємо режим %s → advanced.", mode)
+            log_stage(4, "Перемикаємо режим %s → advanced.", mode)
         rebooted, _ = reboot_to_advanced(
             client, initial, new_password, fingerprint, mode, args.boot_wait,
             source_address=source_address, keep_network=keep_network,
@@ -790,7 +798,7 @@ def provision(args, config, current_password, new_password, *, peers=None, sourc
         mode = query(rebooted, MODE, "режим після перезавантаження")
         if mode != "advanced":
             raise ProvisionError(f"Після перезавантаження отримано режим {mode}. Очікувався advanced.")
-        LOG.info("[5/8] Режим advanced підтверджено. Передаємо й перевіряємо .rsc.")
+        log_stage(5, "Режим advanced підтверджено. Передаємо й перевіряємо .rsc.")
         assigned_name = None
         if identity is None:
             config_path = stage_config(rebooted, config, token, args.startup_delay)
@@ -799,10 +807,10 @@ def provision(args, config, current_password, new_password, *, peers=None, sourc
                 rebooted, source, identity, sequence_file, token, args.startup_delay,
                 exact=requested_identity is not None, router_id=router_id,
             )
-        LOG.info("[6/8] Скидаємо конфігурацію й перезавантажуємо роутер.")
+        log_stage(6, "Скидаємо конфігурацію й перезавантажуємо роутер.")
         reset = f"/system/reset-configuration keep-users=yes no-defaults=yes run-after-reset={ros_string(config_path)}"
         checked(rebooted, f":execute {{ :delay 2s; {reset}; }}", "відправлення команди скидання")
-    LOG.info("[7/8] Чекаємо імпорт і підключення через SSH (%s).", post_import)
+    log_stage(7, "Чекаємо імпорт і підключення через SSH (%s).", post_import)
     try:
         router, final_key = wait_for_peers(
             peers, new_password, args.after_host_key, args.boot_wait,
@@ -820,12 +828,13 @@ def provision(args, config, current_password, new_password, *, peers=None, sourc
             raise ProvisionError("Після скидання режим advanced не підтверджено.")
         LOG.info("Імпорт підтверджено.")
         names = verify_scripts(router, args.scripts)
-        LOG.info("[8/8] Знайдено обидва скрипти. %s.", ", ".join(names))
+        log_stage(8, "Знайдено обидва скрипти. %s.", ", ".join(names))
         actual_name = query(router, "[/system/identity/get name]", "ім’я роутера після імпорту")
         if assigned_name is not None and actual_name != assigned_name:
             raise ProvisionError(f"Після імпорту ім’я роутера {actual_name!r}. Очікувалось {assigned_name!r}.")
         remove_staged_config(router, config_path)
-    LOG.info("Конфігурацію завершено. Назва — %s. IP — %s.", actual_name, actual_ip)
+    LOG.info("Конфігурацію завершено. Назва — %s. IP — %s.", actual_name, actual_ip,
+             extra={"console_color": SUCCESS_COLOR})
     return final_key
 
 
@@ -950,7 +959,7 @@ def append_log(path):
 
 
 def read_first_router_name():
-    print("Введіть назву першого роутера з числом у кінці, наприклад S-10945.", flush=True)
+    print_action("Введіть назву першого роутера з числом у кінці, наприклад S-10945.")
     while True:
         name = read_operator_input(FIRST_NAME_PROMPT).strip()
         try:
@@ -982,7 +991,7 @@ def main(default_settings=None):
     """Return an exit code, or None when an elevated instance takes over."""
     logging.getLogger("paramiko").setLevel(logging.CRITICAL)
     console = logging.StreamHandler()
-    console.setFormatter(logging.Formatter("%(message)s"))
+    console.setFormatter(ConsoleFormatter(console.stream))
     logging.basicConfig(level=logging.INFO, handlers=[console])
     log_open = False
     try:
@@ -1001,7 +1010,7 @@ def main(default_settings=None):
         interactive = args.settings is not None
         direct_windows_lan = interactive and sys.platform == "win32" and args.host == FACTORY_HOST
         if interactive:
-            print("Під’єднайте ПК до LAN-порту MikroTik і ввімкніть роутер.", flush=True)
+            print_action("Під’єднайте ПК до LAN-порту MikroTik і ввімкніть роутер.")
             signal_operator()
         current_password = None if interactive else os.environ.get("MIKROTIK_INITIAL_PASSWORD", "")
         new_password = "admin" if interactive else os.environ.get("MIKROTIK_NEW_PASSWORD", "admin")
@@ -1064,7 +1073,8 @@ def main(default_settings=None):
 
 def hold_result_window():
     logging.shutdown()
-    print("\nЩоб закрити вікно, натисніть ×.", flush=True)
+    print()
+    print_action("Щоб закрити вікно, натисніть ×.")
     signal_operator()
     while True:
         try:
