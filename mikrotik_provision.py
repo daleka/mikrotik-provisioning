@@ -427,20 +427,13 @@ def request_advanced(channel):
     raise ProvisionError("RouterOS не підтвердив, що очікує фізичне підтвердження зміни режиму.")
 
 
-def reboot_to_advanced(client, address, password, key, mode, boot_wait, *, source_address=None, keep_network=None):
+def enable_advanced(client, address, password, key, boot_wait, *, source_address=None, keep_network=None):
     before_uptime = uptime(client)
     before_time = time.monotonic()
 
     def restarted(candidate):
         expected_uptime = before_uptime + time.monotonic() - before_time
         return uptime(candidate) < expected_uptime - 3
-
-    if mode == "advanced":
-        checked(client, ":execute { :delay 2s; /system/reboot; }", "перезавантаження")
-        return wait_for_router(
-            address, password, key, boot_wait, "перезавантаження", restarted, source_address=source_address,
-            keep_network=keep_network, report_reconnect=True,
-        )
 
     with client.get_transport().open_session(timeout=10) as channel:
         request_advanced(channel)
@@ -787,29 +780,26 @@ def provision(args, config, current_password, new_password, *, peers=None, sourc
         if mode not in {"home", "basic", "advanced", "rose"}:
             raise ProvisionError(f"Не розпізнано режим RouterOS. {mode}")
         if mode == "advanced":
-            log_stage(4, "Режим advanced активний. Перезавантажуємо роутер.")
+            log_stage(4, "Режим advanced уже активний.")
         else:
             log_stage(4, "Перемикаємо режим %s → advanced.", mode)
-        rebooted, _ = reboot_to_advanced(
-            client, initial, new_password, fingerprint, mode, args.boot_wait,
-            source_address=source_address, keep_network=keep_network,
-        )
-    with rebooted:
-        mode = query(rebooted, MODE, "режим після перезавантаження")
-        if mode != "advanced":
-            raise ProvisionError(f"Після перезавантаження отримано режим {mode}. Очікувався advanced.")
-        log_stage(5, "Режим advanced підтверджено. Передаємо й перевіряємо .rsc.")
+            activated, _ = enable_advanced(
+                client, initial, new_password, fingerprint, args.boot_wait,
+                source_address=source_address, keep_network=keep_network,
+            )
+            client = sessions.enter_context(activated)
+        log_stage(5, "Передаємо й перевіряємо .rsc.")
         assigned_name = None
         if identity is None:
-            config_path = stage_config(rebooted, config, token, args.startup_delay)
+            config_path = stage_config(client, config, token, args.startup_delay)
         else:
             config_path, assigned_name = stage_numbered_config(
-                rebooted, source, identity, sequence_file, token, args.startup_delay,
+                client, source, identity, sequence_file, token, args.startup_delay,
                 exact=requested_identity is not None, router_id=router_id,
             )
         log_stage(6, "Скидаємо конфігурацію й перезавантажуємо роутер.")
         reset = f"/system/reset-configuration keep-users=yes no-defaults=yes run-after-reset={ros_string(config_path)}"
-        checked(rebooted, f":execute {{ :delay 2s; {reset}; }}", "відправлення команди скидання")
+        checked(client, f":execute {{ :delay 2s; {reset}; }}", "відправлення команди скидання")
     log_stage(7, "Чекаємо імпорт і підключення через SSH (%s).", post_import)
     try:
         router, final_key = wait_for_peers(
